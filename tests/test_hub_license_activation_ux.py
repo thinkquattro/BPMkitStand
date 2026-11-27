@@ -572,3 +572,48 @@ def test_probe_view(views):
     ok = views["probe"]["ok"]
     assert ok["text"] == "Связь есть: сервер активации api.example отвечает (напрямую, 212 мс)."
     assert ok["itText"] == ""
+
+
+def test_active_mcp_stand_shown_on_license_screen_and_stand_row(tmp_path):
+    """поле ``stand_lock`` сводки MCP -> строка «Активный стенд MCP» экрана
+    лицензии и бейдж «активен для MCP» у строки стенда; нет поля -- нет ни того, ни другого."""
+    html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+    assert 'id="lic-mcp-stand-row" hidden' in html and 'id="lic-mcp-stand"' in html
+    js = _read_js()
+    assert "licenseStandLockView(snapshot)" in _extract_function(js, "renderLicensePane")
+    assert "mcpActiveBadge(s.name)" in _extract_function(js, "standNameCell")
+    if NODE is None:
+        pytest.skip("node недоступен в этой среде")
+    lock = {"limit": 1, "active": ["alpha"], "pinned": True, "switches_used": 1,
+            "switches_max": 4, "switches_left": 3, "window_days": 30, "min_interval_hours": 24,
+            "next_switch_at": "2026-11-28T10:05:00Z"}
+    cases = {"pinned": {"stand_lock": lock},
+             "free": {"stand_lock": dict(lock, active=[], pinned=False, switches_used=0,
+                                         switches_left=4, next_switch_at=None)},
+             "none": {"stand_lock": None}, "old": {}}
+    script = "\n".join([
+        _extract_function(js, "formatDate"),
+        _extract_function(js, "isMcpActiveStand"),
+        _extract_function(js, "licenseStandLockView"),
+        f"const CASES = {json.dumps(cases, ensure_ascii=False)};",
+        "const out = {};",
+        "for (const [k, s] of Object.entries(CASES)) out[k] = Object.assign("
+        "licenseStandLockView(s), {alpha: isMcpActiveStand('alpha', s), "
+        "beta: isMcpActiveStand('beta', s)});",
+        "console.log(JSON.stringify(out));",
+    ])
+    path = tmp_path / "stand_lock.js"
+    path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([NODE, str(path)], capture_output=True, text=True,
+                          env=dict(os.environ, TZ="UTC"), encoding="utf-8", errors="replace",
+                          timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert out["pinned"]["visible"] and out["pinned"]["alpha"] and not out["pinned"]["beta"]
+    assert out["pinned"]["text"] == ("«alpha» · смен осталось 3 из 4 за 30 дн., "
+                                     "следующая — не раньше 28.11.2026 10:05")
+    assert "не более 4 раз за 30 дн." in out["pinned"]["title"]
+    assert out["free"]["text"].startswith("закрепится при первом обращении")
+    assert "смена доступна сейчас" in out["free"]["text"] and not out["free"]["alpha"]
+    for key in ("none", "old"):
+        assert out[key]["visible"] is False and out[key]["alpha"] is False
