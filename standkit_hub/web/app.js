@@ -1470,7 +1470,66 @@
   }
 
   function standNameCell(s) {
-    return `<b class="stand-name">${escapeHtml(s.name)}</b>${hostChip(s)}`;
+    return `<b class="stand-name">${escapeHtml(s.name)}</b>${hostChip(s)}${mcpActiveBadge(s.name)}`;
+  }
+
+  /**
+   * Бейдж «активен для MCP» у строки стенда: тариф с лимитом проектов,
+   * стенд — активный стенд MCP по полю ``stand_lock`` сводки лицензии. Сводка
+   * лицензии приходит отдельным опросом; пока её нет — бейджа нет.
+   */
+  function mcpActiveBadge(name) {
+    let snapshot = null;
+    try {
+      snapshot = lastLicense;
+    } catch (e) {
+      /* таблица отрисована раньше, чем объявлен снимок лицензии */
+    }
+    if (!isMcpActiveStand(name, snapshot)) return "";
+    const title = licenseStandLockView(snapshot).title;
+    return ` <span class="badge badge-mcp-active" title="${escapeAttr(title)}">активен для MCP</span>`;
+  }
+
+  /** Стенд ``name`` — активный стенд MCP по ``stand_lock`` сводки лицензии. */
+  function isMcpActiveStand(name, snapshot) {
+    const lock = snapshot && snapshot.stand_lock;
+    if (!lock || typeof lock !== "object" || !lock.pinned) return false;
+    return Array.isArray(lock.active) && lock.active.indexOf(name) >= 0;
+  }
+
+  /**
+   * Строка «Активный стенд MCP» экрана лицензии: поле ``stand_lock``
+   * сводки ``setup license-info --json``. На тарифе с лимитом проектов стенды в
+   * диспетчере регистрируются без ограничения, но MCP работает только с активным;
+   * сменить его — сделать стенд стендом по умолчанию, по квоте смен. Нет поля
+   * (тариф без лимита, старый MCP) — строки нет. Возвращает ``{visible, text, title}``.
+   */
+  function licenseStandLockView(snapshot) {
+    const lock = snapshot && snapshot.stand_lock;
+    if (!lock || typeof lock !== "object") return { visible: false, text: "", title: "" };
+    const names = (Array.isArray(lock.active) ? lock.active : []).filter((n) => !!n);
+    const who = !lock.pinned
+      ? "закрепится при первом обращении BPMkit к стенду по умолчанию"
+      : (names.length ? names.map((n) => `«${n}»`).join(", ") : "закреплён");
+    const max = Number(lock.switches_max) || 0;
+    const left = Number(lock.switches_left);
+    const days = Number(lock.window_days) || 30;
+    const hours = Number(lock.min_interval_hours) || 24;
+    let next = "смена доступна сейчас";
+    if (lock.next_switch_at) {
+      const at = new Date(lock.next_switch_at);
+      const time = Number.isNaN(at.getTime()) ? "" :
+        ` ${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
+      next = `следующая — не раньше ${formatDate(lock.next_switch_at)}${time}`;
+    }
+    const quota = max
+      ? `смен осталось ${Number.isFinite(left) ? left : "—"} из ${max} за ${days} дн., ${next}`
+      : "";
+    const title = "Тариф с лимитом проектов: стенды в диспетчере регистрируются без " +
+      "ограничения, но BPMkit работает только с активным стендом. Сменить активный стенд — " +
+      "сделать нужный стенд стендом по умолчанию" +
+      (max ? ` (не чаще раза в ${hours} ч и не более ${max} раз за ${days} дн.)` : "") + ".";
+    return { visible: true, text: quota ? `${who} · ${quota}` : who, title };
   }
 
   const REMOTE_HTTP_TITLE =
@@ -5566,6 +5625,14 @@
     if (activatedKey) activatedKey.textContent = activation.key;
     byId("lic-source").textContent =
       LICENSE_SOURCE_LABELS[snapshot.source] || snapshot.source || "—";
+    const standLock = licenseStandLockView(snapshot);
+    const standRow = byId("lic-mcp-stand-row");
+    if (standRow) {
+      standRow.hidden = !standLock.visible;
+      const standEl = byId("lic-mcp-stand");
+      standEl.textContent = standLock.text || "—";
+      standEl.title = standLock.title;
+    }
 
     // Сырая ошибка — только свёрнутой, и только когда рядом уже есть фраза для
     // человека (у старого MCP фразы нет, и сырой текст стоит в строке «Активация»).

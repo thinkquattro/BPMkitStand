@@ -1423,6 +1423,16 @@ body.hub-offline .stands-table-wrap {
   }
 }
 
+/* «активен для MCP» — тариф с лимитом проектов: BPMkit работает только
+   с этим стендом. Не состояние процесса, а пометка лицензии — контурный бейдж. */
+.badge-mcp-active {
+  background: transparent;
+  color: var(--bpmkit-ok);
+  border: 1px solid var(--bpmkit-ok);
+  font-weight: 500;
+  cursor: help;
+}
+
 /* «вне диспетчера» — стенд жив, но поднят мимо диспетчера (нет pidfile).
    Не авария (поэтому не красный) и не норма (поэтому не зелёный): контурный
    предупреждающий бейдж рядом с обычным up/down. */
