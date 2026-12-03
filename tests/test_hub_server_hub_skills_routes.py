@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import pytest
 
+import standkit_companion.skills_channel as skills_channel_module
+import standkit_hub.installed_exe as installed_exe_module
 import standkit_hub.server as server_module
 from standkit_hub.config import CompanionSettings
 from tests.test_hub_companion_api import (
@@ -146,6 +148,12 @@ def test_open_folder_plugin_calls_logs_browser_open_folder(tmp_path, monkeypatch
     _install_stub_runner(monkeypatch, _StubRunner())
     base_url, token, *_ = _start_hub(tmp_path)
 
+    # папка канала существует -- кнопка открывает именно её
+    channel_plugin = tmp_path / "channel" / "plugin"
+    channel_plugin.mkdir(parents=True)
+    monkeypatch.setattr(skills_channel_module, "bpmkit_config_dir",
+                        lambda: channel_plugin.parent)
+
     calls = []
 
     class _Result:
@@ -161,4 +169,51 @@ def test_open_folder_plugin_calls_logs_browser_open_folder(tmp_path, monkeypatch
     status, body, _ = _post(base_url, "/api/hub/open-folder", token, body={"target": "plugin"})
     assert status == 200, body
     assert body["ok"] is True
-    assert len(calls) == 1
+    assert calls == [channel_plugin]
+
+
+def test_open_folder_falls_back_to_install_plugin_dir(tmp_path, monkeypatch):
+    """Канал ещё не скачивал плагин (папки нет) -- открывается папка plugin
+    каталога установки, куда её кладёт установщик."""
+    _install_stub_runner(monkeypatch, _StubRunner())
+    base_url, token, *_ = _start_hub(tmp_path)
+
+    # папка канала НЕ существует
+    monkeypatch.setattr(skills_channel_module, "bpmkit_config_dir",
+                        lambda: tmp_path / "channel")
+    install_plugin = tmp_path / "install" / "plugin"
+    install_plugin.mkdir(parents=True)
+    monkeypatch.setattr(installed_exe_module, "install_dirs",
+                        lambda: [str(tmp_path / "install")])
+
+    calls = []
+
+    class _Result:
+        ok = True
+        message = "открыто"
+
+    def _fake_open_folder(path):
+        calls.append(path)
+        return _Result()
+
+    monkeypatch.setattr(server_module.logs_browser, "open_folder", _fake_open_folder)
+
+    status, body, _ = _post(base_url, "/api/hub/open-folder", token, body={"target": "plugin"})
+    assert status == 200, body
+    assert body["ok"] is True
+    assert calls == [install_plugin]
+
+
+def test_open_folder_clear_message_when_no_dir(tmp_path, monkeypatch):
+    """Ни папки канала, ни папки установки -- понятный текст вместо HTTP 400."""
+    _install_stub_runner(monkeypatch, _StubRunner())
+    base_url, token, *_ = _start_hub(tmp_path)
+
+    monkeypatch.setattr(skills_channel_module, "bpmkit_config_dir",
+                        lambda: tmp_path / "channel")
+    monkeypatch.setattr(installed_exe_module, "install_dirs", lambda: [])
+
+    status, body, _ = _post(base_url, "/api/hub/open-folder", token, body={"target": "plugin"})
+    assert status == 200, body
+    assert body["ok"] is False
+    assert "Папка плагина ещё не создана" in body["message"]
