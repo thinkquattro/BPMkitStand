@@ -2152,6 +2152,7 @@
 - Первый публичный релиз ядра `standkit` + агента `standkit_agent` + веб-дашборда
   `standkit_hub` на PyPI; фронт-README, `docs/REMOTE_STANDS.md`, скриншоты.
 
+[0.12.32]: https://pypi.org/project/standkit/0.12.32/
 [0.12.31]: https://pypi.org/project/standkit/0.12.31/
 [0.12.30]: https://pypi.org/project/standkit/0.12.30/
 [0.12.29]: https://pypi.org/project/standkit/0.12.29/
