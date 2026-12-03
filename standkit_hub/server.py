@@ -2965,9 +2965,33 @@ def make_handler(
                 self._send_json(500, {"error": f"Не удалось определить папку плагина: "
                                                 f"{type(exc).__name__}: {exc}"})
                 return
-            result = logs_browser.open_folder(plugin_dir)
-            self._send_json(200 if result.ok else 400,
-                            {"ok": result.ok, "message": result.message, "target": target})
+            # Кандидаты на открытие: папка канала (создаётся при первом скачивании
+            # плагина), затем папка plugin в каталогах установки (её кладёт
+            # установщик). Открываем первый СУЩЕСТВУЮЩИЙ -- иначе кнопка «папка»
+            # у карточки даёт HTTP 400 до первого скачивания плагина.
+            candidates = [plugin_dir]
+            try:
+                from standkit_hub import installed_exe as _installed_exe
+                for base in _installed_exe.install_dirs():
+                    cand = Path(base) / _skills_channel.PLUGIN_DIRNAME
+                    if cand not in candidates:
+                        candidates.append(cand)
+            except Exception:  # noqa: BLE001 - список установки best-effort
+                pass
+            for cand in candidates:
+                if cand.exists():
+                    result = logs_browser.open_folder(cand)
+                    self._send_json(200 if result.ok else 400,
+                                    {"ok": result.ok, "message": result.message,
+                                     "target": target})
+                    return
+            # Ни одной папки нет -- понятный текст вместо HTTP 400.
+            shown = "\n".join(f"- {c}" for c in candidates)
+            self._send_json(200, {"ok": False, "target": target,
+                                  "message": ("Папка плагина ещё не создана. Скачайте "
+                                              "плагин через «Проверить скиллы» или "
+                                              "положите .plugin-файл в одну из папок:\n"
+                                              + shown)})
 
         def _api_hub_shutdown(self) -> None:
             """
