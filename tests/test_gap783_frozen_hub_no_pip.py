@@ -178,7 +178,10 @@ def test_paid_exe_row_shows_channel_buttons_or_installer_hint(rendered):
 
     new = rendered["hub"]["exe_new_known"]
     assert new["upd-hub-stage-btn"]["hidden"] is False
-    assert new["upd-hub-installer-note"]["hidden"] is True
+    # GAP-1774: при «новая версия есть, но ещё не скачана» подсказка двух шагов
+    # видна (раньше `hasNew` её прятал) и несёт текст «Скачать → Установить».
+    assert new["upd-hub-installer-note"]["hidden"] is False
+    assert "Скачать" in new["upd-hub-installer-note"]["text"]
 
     staged = rendered["hub"]["exe_staged"]
     assert staged["upd-hub-apply-btn"]["hidden"] is False

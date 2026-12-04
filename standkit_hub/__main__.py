@@ -548,6 +548,15 @@ def main(argv: list[str] | None = None) -> int:
         help="pid процесса, чьего выхода нужно дождаться перед подменой (только с "
              "--apply-self-update)",
     )
+    parser.add_argument(
+        "--result-file",
+        default=None,
+        help=(
+            "файл, куда помощник пишет исход самообновления {rc, reason, at} "
+            "(только с --apply-self-update) — внутренний флаг, которым канал "
+            "передаёт помощнику путь исхода для окна «Обновления» (GAP-1779)"
+        ),
+    )
     args = parser.parse_args(argv)
 
     # Лог поднимаем ПЕРВЫМ делом после разбора аргументов — до mutex/bind/
@@ -576,7 +585,8 @@ def main(argv: list[str] | None = None) -> int:
             print("[standkit-hub] --apply-self-update требует --target и --wait-pid")
             return 1
         return _self_update.run_self_update_helper(
-            target=args.target, wait_pid=args.wait_pid)
+            target=args.target, wait_pid=args.wait_pid,
+            result_file=args.result_file)
 
     # Необработанное исключение обязано остаться в логе, а не исчезнуть вместе
     # с невидимым stderr: без этого «диспетчер просто пропал» — всё, что

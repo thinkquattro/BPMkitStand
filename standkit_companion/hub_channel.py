@@ -34,6 +34,7 @@ pip-режиме отказывают `self_update_unsupported` ДО любог�
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -437,6 +438,7 @@ def hub_status(state) -> dict:
         "known_latest": known_latest,
         "staged": staged,
         "self_update_launched": state.hub.get("self_update_launched"),
+        "self_update_outcome": self_update_outcome(state),
         "update_available": update_available,
         # была ли проверка вообще и чем кончилась -- без этого окно
         # рисовало «последняя» диспетчеру, который ни разу не проверялся.
@@ -444,6 +446,39 @@ def hub_status(state) -> dict:
         "status": state.hub.get("last_status"),
         "detail": state.hub.get("last_detail") or "",
     }
+
+
+def self_update_outcome(state) -> Optional[dict]:
+    """Исход последнего помощника самообновления (GAP-1779): `{rc, reason, at}`.
+
+    Читается из файла исхода, путь к которому помощник получил через
+    `--result-file`, а `apply_self_update` сохранил в
+    `self_update_launched.result`. `None` — помощник ещё не писал исход (не
+    запускался, либо файла нет). Возврат `None` здесь — НЕ ошибка: окно
+    «Обновления» по `None` рисует обычное состояние «запущено/ожидание», а по
+    ненулевому `rc` — честную причину отказа с путём к журналу.
+    """
+    launched = state.hub.get("self_update_launched")
+    if not isinstance(launched, dict):
+        return None
+    result_path = str(launched.get("result") or "")
+    if not result_path:
+        return None
+    try:
+        raw = Path(result_path).read_text(encoding="utf-8")
+        data = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        return {
+            "rc": int(data.get("rc")),
+            "reason": str(data.get("reason") or ""),
+            "at": data.get("at"),
+        }
+    except (TypeError, ValueError):
+        return None
 
 
 # ======================================================================================
@@ -454,11 +489,38 @@ def hub_status(state) -> dict:
 #: модули развязаны намеренно (см. докстринг модуля про `apply_self_update`).
 ELEVATION_WINERROR = 740
 
+#: Единый совет при `elevation_required` (GAP-1776): раньше два пути
+#: (`_ensure_target_writable` и ветка `ELEVATION_WINERROR` в
+#: `apply_self_update`) говорили РАЗНОЕ про одно и то же. Один источник —
+#: одна формулировка: «перезапустите с правами администратора / обновите
+#: установщиком».
+ELEVATION_ADVICE = (
+    "Перезапустите диспетчер с правами администратора и повторите, либо "
+    "обновите его установщиком (кнопка «Установить обновление» в карточке MCP-сервера)."
+)
+
+
+def _elevation_required_error(where: str) -> ChannelError:
+    """`ChannelError(kind="elevation_required")` с ЕДИНЫМ текстом совета (GAP-1776).
+
+    `where` — короткий контекст конкретного места отказа (папка диспетчера /
+    запуск помощника); сам совет — всегда `ELEVATION_ADVICE`, без расхождений."""
+    return ChannelError(
+        f"Нет прав администратора для самообновления диспетчера ({where}). {ELEVATION_ADVICE}",
+        kind="elevation_required",
+    )
+
+
 #: Флаги CLI хаба, которыми запускается ПОМОЩНИК самообновления (тот же exe,
 #: см. `standkit_hub/__main__.py::_maybe_apply_self_update`).
 _APPLY_FLAG = "--apply-self-update"
 _TARGET_FLAG = "--target"
 _WAIT_PID_FLAG = "--wait-pid"
+#: Флаг, которым `apply_self_update` передаёт помощнику путь файла исхода
+#: (GAP-1779): помощник пишет туда `{rc, reason, at}`, а `self_update_outcome`
+#: читает и отдаёт в `/api/companion/status` — иначе исход уходил только в лог
+#: `hub_self_update.log`, и окно «Обновления» висело «Диспетчер обновляется…».
+_RESULT_FLAG = "--result-file"
 
 
 def _ensure_target_writable(target: Path) -> None:
@@ -477,12 +539,8 @@ def _ensure_target_writable(target: Path) -> None:
             probe.unlink()
         except OSError:
             pass
-        raise ChannelError(
-            "Нет прав на запись в папку диспетчера ({}) — он установлен «для всех "
-            "пользователей». Обновите его установщиком (кнопка «Установить обновление» "
-            "в карточке MCP-сервера) либо перезапустите диспетчер с правами "
-            "администратора и повторите.".format(target.parent),
-            kind="elevation_required",
+        raise _elevation_required_error(
+            f"папка {target.parent} недоступна на запись (диспетчер установлен «для всех пользователей»)"
         ) from None
 
 
@@ -567,21 +625,17 @@ def apply_self_update(state, ctx) -> dict:
     _ensure_target_writable(Path(target_exe))
 
     log_path = companion_workdir(ctx) / "hub_self_update.log"
+    result_path = companion_workdir(ctx) / "hub_self_update_result.json"
     try:
         pid = spawn_hidden(
             [str(src), _APPLY_FLAG, _TARGET_FLAG, target_exe,
-             _WAIT_PID_FLAG, str(current_pid)],
+             _WAIT_PID_FLAG, str(current_pid), _RESULT_FLAG, str(result_path)],
             # помощник переживает диспетчер — без переменных загрузчика PyInstaller
             cwd=src.parent, log_path=log_path, env=independent_child_env())
     except ProcessError as exc:
         cause = exc.__cause__
         if getattr(cause, "winerror", None) == ELEVATION_WINERROR:
-            raise ChannelError(
-                "Диспетчеру нужны права администратора для самообновления (установлен "
-                "«для всех пользователей»). Перезапустите диспетчер с правами "
-                f"администратора и повторите, либо обновите его установщиком: {src}",
-                kind="elevation_required",
-            ) from None
+            raise _elevation_required_error(f"запуск помощника отказан Windows: {src}") from None
         raise ChannelError(
             f"Не удалось запустить помощника самообновления {src}: {exc}",
             kind="local_io",
@@ -597,6 +651,7 @@ def apply_self_update(state, ctx) -> dict:
         "launched_at": launched_at,
         "key_id": verified.get("key_id"),
         "log": str(log_path),
+        "result": str(result_path),
     }
     state.mark("hub", "ok", f"Помощник самообновления диспетчера запущен (pid={pid}) — "
                            f"диспетчер сейчас завершится и перезапустится новой версией")

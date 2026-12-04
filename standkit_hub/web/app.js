@@ -2465,6 +2465,7 @@
         }
       }
       updateAboutElevation(data);
+      renderUpdatesElevationWarning();
     } catch (e) {
       if (btn) btn.hidden = true;
       updateAboutElevation(null);
@@ -2930,6 +2931,19 @@
     if (elevatedOpOverlayCloseBtn) elevatedOpOverlayCloseBtn.addEventListener("click", hideElevatedOpOverlay);
     setupStandElevationError();
     setupAboutElevation();
+    setupUpdatesElevation();
+  }
+
+  // GAP-1778: кнопка «Перезапустить с правами администратора» в окне
+  // «Обновления» — тот же сценарий перезапуска с повышением, что у щита и
+  // «О программе» (перезапуск → повторная установка по кнопке). Отдельная
+  // функция, а не кусок длинного setupElevation: тест достаёт её целиком
+  // через `_extract_function`, не упираясь в обрезку большой функции.
+  function setupUpdatesElevation() {
+    const updElevationBtn = document.getElementById("upd-elevation-restart-btn");
+    if (updElevationBtn) {
+      updElevationBtn.addEventListener("click", () => restartElevatedFlow(updElevationBtn));
+    }
   }
 
   // --- «О программе»: кнопка перезапуска и однократная операция ---
@@ -3542,6 +3556,7 @@
     // 02.10.2026: подпись одна для обеих редакций.
     if (checkBtnLabel) checkBtnLabel.textContent = "Проверить обновления";
     syncWhatsNewButtons();
+    renderUpdatesElevationWarning();
 
     const checkedAt = byId("updates-checked-at");
     if (checkedAt) {
@@ -3554,6 +3569,17 @@
         checkedAt.textContent = "";
       }
     }
+  }
+
+  // GAP-1778: предупреждение в окне «Обновления», что установке могут
+  // понадобиться права администратора, и кнопка перезапуска с ними. Показ
+  // решает по ПОСЛЕДНЕМУ ответу GET /api/hub/elevation (lastElevationData),
+  // а не по догадке: без прав и с возможностью перезапуска — предупреждаем.
+  function renderUpdatesElevationWarning() {
+    const banner = byId("upd-elevation-warning");
+    if (!banner) return;
+    const data = lastElevationData;
+    banner.hidden = !(data && data.elevated === false && data.can_restart);
   }
 
   /** «обновлено 2 ч назад» / «обновлено 08.09.2026 13:40» — по возрасту метки. */
@@ -3743,7 +3769,7 @@
     }
   }
 
-  function showInstallOverlay(text, hint, closable) {
+  function showInstallOverlay(text, hint, closable, actionLabel, actionHandler) {
     const overlay = byId("install-overlay");
     if (!overlay) return;
     byId("install-overlay-text").textContent = text;
@@ -3751,7 +3777,15 @@
     hintEl.textContent = hint || "";
     hintEl.hidden = !hint;
     const footer = byId("install-overlay-footer");
-    if (footer) footer.hidden = !closable;
+    if (footer) footer.hidden = !(closable || actionHandler);
+    const actionBtn = byId("install-overlay-action-btn");
+    if (actionBtn) {
+      actionBtn.hidden = !actionHandler;
+      if (actionHandler) {
+        actionBtn.textContent = actionLabel || "Продолжить";
+        actionBtn.onclick = actionHandler;
+      }
+    }
     overlay.hidden = false;
   }
 
@@ -3898,12 +3932,36 @@
         }
       }
     }
+    const selfUpdateReason = await readHubSelfUpdateReason();
     showInstallOverlay(
-      "Не дождались перезапуска диспетчера после самообновления.",
-      (launch && launch.log ? `Журнал: ${launch.log}. ` : "") +
+      selfUpdateReason ? "Обновление диспетчера не удалось." : "Не дождались перезапуска диспетчера после самообновления.",
+      (selfUpdateReason ? selfUpdateReason + ". " : "") +
+        (launch && launch.log ? `Журнал: ${launch.log}. ` : "") +
         "Откройте дашборд ярлыком «BPMkit — диспетчер стендов» и проверьте версию в «О программе».",
-      true
+      true,
+      "Проверить",
+      () => { window.location.reload(); }
     );
+  }
+
+  // GAP-1779: честно прочитать, ЧЕМ кончилось самообновление (исход помощника
+  // пишется в `self_update_outcome` и отдаётся через /api/companion/status).
+  // Пусто — хаб ещё не отвечает либо исхода нет; тогда причину покажет
+  // renderHubRow после перезагрузки страницы.
+  async function readHubSelfUpdateReason() {
+    try {
+      const st = await apiGet("/api/companion/status");
+      const hub = hubBlock(st);
+      const outcome = (hub && hub.self_update_outcome) || null;
+      if (outcome && outcome.rc !== 0) {
+        return (outcome.reason || "неизвестная причина") +
+          ((hub.self_update_launched && hub.self_update_launched.log)
+            ? ` Журнал: ${hub.self_update_launched.log}` : "");
+      }
+    } catch (e) {
+      /* хаб ещё не отвечает — не ошибка этого ожидания */
+    }
+    return "";
   }
 
   async function applyHubFlow(btn) {
@@ -3924,7 +3982,18 @@
       const data = await apiSend("POST", COMPANION_ACTION_PATHS.apply_hub, {});
       launched = (data && data.result) || {};
     } catch (e) {
-      errorEl.textContent = describeApiError(e);
+      // GAP-1775: сервер сразу вызывает request_self_shutdown, поэтому ответ
+      // может оборваться — ошибку нельзя писать в errorEl уже закрытого окна.
+      // Явный оверлей с кнопкой «Проверить» вместо молчаливой ошибки.
+      closeUpdatesDialog();
+      showInstallOverlay(
+        "Не удалось получить подтверждение от диспетчера — возможно, он уже перезапускается.",
+        describeApiError(e) + ". Проверьте, открылся ли диспетчер заново, и обновите страницу.",
+        true,
+        "Проверить",
+        () => { window.location.reload(); }
+      );
+      return;
     } finally {
       companionBusy = false;
       clearButtonBusy(btn);
@@ -4619,7 +4688,14 @@
     return `${current} · ${frozen ? "установщик" : "pip"}`;
   }
 
+  // GAP-1774: подсказка двухшагового «Скачать → Установить» и дефолтная
+  // подпись «обновляется установщиком» — один источник текста, чтобы
+  // renderHubRow не хранил строки в двух местах (и чтобы тесты цеплялись за
+  // константу, а не за байты HTML). Объявлены ВНУТРИ renderHubRow: тесты
+  // вырезают тело функции и исполняют его без внешнего контекста.
   function renderHubRow(status) {
+    const HUB_TWO_STEP_HINT = "Два шага: нажмите «Скачать», затем «Установить».";
+    const HUB_INSTALLER_DEFAULT_NOTE = "Обновление — установщиком BPMkit";
     const hub = hubBlock(status);
     const frozen = hubIsFrozen(hub);
     const current = hub.current || hubVersion || "";
@@ -4677,14 +4753,47 @@
           applyBtn.textContent = `Установить ${staged}`;
         }
       }
-      if (installerNote) installerNote.hidden = !!(hasNew || staged);
+      if (installerNote) {
+        if (hasNew && !staged) {
+          // GAP-1774: подсказка двух шагов видна ИМЕННО тогда, когда человеку
+          // нужен следующий шаг (скачать) — раньше `hasNew` её прятал, и
+          // «Скачать → Установить» оставался необъяснённым.
+          installerNote.hidden = false;
+          installerNote.textContent = HUB_TWO_STEP_HINT;
+        } else if (staged) {
+          installerNote.hidden = true;
+        } else {
+          installerNote.hidden = false;
+          installerNote.textContent = HUB_INSTALLER_DEFAULT_NOTE;
+        }
+      }
       if (currentEl) {
         currentEl.title = "Диспетчер стендов из установщика BPMkit. Обновление — кнопками канала (Скачать → Установить) или новым установщиком BPMkit";
       }
     }
 
+    // GAP-1779: исход помощника самообновления. Ненулевой rc — самообновление
+    // не удалось: «Диспетчер обновляется…» не должен висеть вечно, вместо
+    // него — честная причина с путём к журналу и кнопкой «Обновить установщиком».
+    const outcome = (hub && hub.self_update_outcome) || null;
+    const selfUpdateFailed = !!(outcome && outcome.rc !== 0);
     const waitNote = byId("upd-hub-wait-note");
-    if (waitNote) waitNote.hidden = !(hub.self_update_launched && hub.self_update_launched.pid);
+    if (waitNote) {
+      waitNote.hidden = selfUpdateFailed ||
+        !(hub.self_update_launched && hub.self_update_launched.pid);
+    }
+    const failNote = byId("upd-hub-selfupdate-fail");
+    if (failNote) {
+      failNote.hidden = !selfUpdateFailed;
+      const failText = byId("upd-hub-selfupdate-fail-text");
+      if (failText) {
+        failText.textContent = selfUpdateFailed
+          ? `${outcome.reason || "неизвестная причина"}. Журнал: ${(hub.self_update_launched && hub.self_update_launched.log) || "—"}`
+          : "";
+      }
+    }
+    const installerBtn = byId("upd-hub-installer-btn");
+    if (installerBtn) installerBtn.hidden = !selfUpdateFailed;
     setDetail("upd-hub-detail", hub.status === "error" ? String(hub.detail || "") : "");
   }
 
@@ -4903,11 +5012,18 @@
   function updateCompanionActions(status) {
     const allowed = (status && status.actions) || {};
     const enabled = !status || status.enabled !== false;
+    // GAP-1779: самообновление диспетчера не удалось — «Установить» гаснет
+    // по факту (нельзя молча предлагать повторить то, что только что не
+    // удалось), пока человек не обновит установщиком или не поднимет права.
+    const hubOutcome = (hubBlock(status) || {}).self_update_outcome;
+    const hubSelfUpdateFailed = !!(hubOutcome && hubOutcome.rc !== 0);
     document.querySelectorAll("[data-companion-action]").forEach((btn) => {
       const action = btn.dataset.companionAction;
       const ok = allowed[action] === true && !companionBusy;
-      btn.disabled = !ok;
-      if (companionBusy) {
+      btn.disabled = !ok || (action === "apply_hub" && hubSelfUpdateFailed);
+      if (action === "apply_hub" && hubSelfUpdateFailed) {
+        btn.title = "Самообновление не удалось — обновите установщиком или перезапустите с правами администратора";
+      } else if (companionBusy) {
         btn.title = "Дождитесь завершения текущего действия";
       } else if (!enabled) {
         btn.title = COMPANION_DISABLED_REASON;
@@ -5020,6 +5136,26 @@
     }
   }
 
+  // exe-сборка (frozen) в ТЕКУЩЕМ виде окна «Обновления». Платный вид знает
+  // frozen из канала (hub.frozen / hub.mode === "exe"), свободный — из
+  // self-version (mode === "frozen"; сервер для exe PyPI не спрашивает).
+  function updatesHubIsFrozen() {
+    if (lastCompanionStatus && hubIsFrozen(hubBlock(lastCompanionStatus))) return true;
+    return !!(lastSelfVersion && lastSelfVersion.mode === "frozen");
+  }
+
+  // Логика кнопки «Проверить обновления»: платная редакция с действующей
+  // лицензией — канал издателя; exe без лицензии — честное «обновите
+  // установщиком» (PyPI для exe бессмысленна); pip без лицензии — self-version.
+  function onUpdatesCheckClick(btn) {
+    if (companionAvailable && licenseChannelOk()) return runCompanionAction("check_update", btn);
+    if (updatesHubIsFrozen()) {
+      toast("Канал издателя недоступен без действующей лицензии — обновите BPMkit установщиком");
+      return undefined;
+    }
+    return runSelfVersionCheck(btn);
+  }
+
   function setupUpdatesDialog() {
     const modeSelect = byId("upd-mode-select");
     if (modeSelect) {
@@ -5100,13 +5236,13 @@
     }, true);
     byId("updates-close-btn").addEventListener("click", closeUpdatesDialog);
     // одна кнопка «Проверить [обновления]» в подвале — платная редакция
-    // дёргает канал издателя, свободная — self-version force-check.
+    // дёргает канал издателя, свободная — self-version force-check. Но exe-
+    // сборка (frozen) без действующей лицензии НЕ уходит в PyPI: сервер для
+    // exe PyPI не спрашивает вовсе (self-version возвращает mode=frozen без
+    // сети) — вместо бесполезной проверки честное «обновите установщиком».
     const checkBtn = byId("updates-check-btn");
     if (checkBtn) {
-      checkBtn.addEventListener("click", () => {
-        if (companionAvailable && licenseChannelOk()) return runCompanionAction("check_update", checkBtn);
-        return runSelfVersionCheck(checkBtn);
-      });
+      checkBtn.addEventListener("click", () => onUpdatesCheckClick(checkBtn));
     }
     bindOverlayDismiss(byId("updates-overlay"), closeUpdatesDialog);
     document.addEventListener("keydown", (evt) => {
