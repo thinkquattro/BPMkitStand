@@ -449,7 +449,7 @@ def hub_status(state) -> dict:
 
 
 def self_update_outcome(state) -> Optional[dict]:
-    """Исход последнего помощника самообновления (GAP-1779): `{rc, reason, at}`.
+    """Исход последнего помощника самообновления: `{rc, reason, at}`.
 
     Читается из файла исхода, путь к которому помощник получил через
     `--result-file`, а `apply_self_update` сохранил в
@@ -489,7 +489,7 @@ def self_update_outcome(state) -> Optional[dict]:
 #: модули развязаны намеренно (см. докстринг модуля про `apply_self_update`).
 ELEVATION_WINERROR = 740
 
-#: Единый совет при `elevation_required` (GAP-1776): раньше два пути
+#: Единый совет при `elevation_required`: раньше два пути
 #: (`_ensure_target_writable` и ветка `ELEVATION_WINERROR` в
 #: `apply_self_update`) говорили РАЗНОЕ про одно и то же. Один источник —
 #: одна формулировка: «перезапустите с правами администратора / обновите
@@ -501,7 +501,7 @@ ELEVATION_ADVICE = (
 
 
 def _elevation_required_error(where: str) -> ChannelError:
-    """`ChannelError(kind="elevation_required")` с ЕДИНЫМ текстом совета (GAP-1776).
+    """`ChannelError(kind="elevation_required")` с ЕДИНЫМ текстом совета.
 
     `where` — короткий контекст конкретного места отказа (папка диспетчера /
     запуск помощника); сам совет — всегда `ELEVATION_ADVICE`, без расхождений."""
@@ -517,7 +517,7 @@ _APPLY_FLAG = "--apply-self-update"
 _TARGET_FLAG = "--target"
 _WAIT_PID_FLAG = "--wait-pid"
 #: Флаг, которым `apply_self_update` передаёт помощнику путь файла исхода
-#: (GAP-1779): помощник пишет туда `{rc, reason, at}`, а `self_update_outcome`
+#:: помощник пишет туда `{rc, reason, at}`, а `self_update_outcome`
 #: читает и отдаёт в `/api/companion/status` — иначе исход уходил только в лог
 #: `hub_self_update.log`, и окно «Обновления» висело «Диспетчер обновляется…».
 _RESULT_FLAG = "--result-file"

@@ -73,7 +73,7 @@ RC_WAIT_TIMEOUT = 1
 RC_ELEVATION_REQUIRED = 2
 RC_LOCAL_IO = 3
 
-#: Человекочитаемые причины исходов помощника (GAP-1779): помощник возвращает
+#: Человекочитаемые причины исходов помощника: помощник возвращает
 #: КОД, а окно «Обновления» и человек должны видеть ПРИЧИНУ с путём к журналу,
 #: а не голый номер, который раньше уходил только в `hub_self_update.log`.
 RC_REASONS = {
@@ -149,7 +149,7 @@ def write_self_update_outcome(result_file: Optional[str], rc: int) -> None:
     """Записать исход помощника в `result_file` (JSON `{rc, reason, at}`).
 
     Best-effort и только для диагностики: сбой записи не должен ни ронять
-    помощника, ни менять код возврата (GAP-1779) — иначе человек, у которого
+    помощника, ни менять код возврата — иначе человек, у которого
     самообновление не удалось, ещё и не узнает причину. `result_file is None`
     (старый вызывающий, тест без результата) — тихий no-op."""
     if not result_file:
@@ -175,7 +175,7 @@ def run_self_update_helper(*, target: str, wait_pid: int,
     `self_path` — переопределение источника подмены, только для тестов
     (штатно — `sys.executable`, реальный путь к ЭТОМУ запущенному exe).
     `result_file` — файл, куда помощник пишет исход `{rc, reason, at}`
-    (GAP-1779): его читает `standkit_companion.hub_channel.self_update_outcome`
+   : его читает `standkit_companion.hub_channel.self_update_outcome`
     и отдаёт в `/api/companion/status`, чтобы окно «Обновления» узнало, ЧЕМ
     кончилось самообновление, а не висело «Диспетчер обновляется…» вечно."""
     def _finish(rc: int) -> int:
