@@ -39,6 +39,7 @@ exe> --wait-pid <pid старого процесса>` ДО того, как с�
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -71,6 +72,16 @@ RC_OK = 0
 RC_WAIT_TIMEOUT = 1
 RC_ELEVATION_REQUIRED = 2
 RC_LOCAL_IO = 3
+
+#: Человекочитаемые причины исходов помощника (GAP-1779): помощник возвращает
+#: КОД, а окно «Обновления» и человек должны видеть ПРИЧИНУ с путём к журналу,
+#: а не голый номер, который раньше уходил только в `hub_self_update.log`.
+RC_REASONS = {
+    RC_OK: "обновление диспетчера завершено успешно",
+    RC_WAIT_TIMEOUT: "старый процесс диспетчера не завершился за отведённое время",
+    RC_ELEVATION_REQUIRED: "нет прав администратора на запись в файл диспетчера",
+    RC_LOCAL_IO: "не удалось подменить или запустить файл диспетчера",
+}
 
 
 def _wait_for_exit(pid: int, *, timeout: float = WAIT_EXIT_TIMEOUT_S,
@@ -134,12 +145,43 @@ def _relaunch_previous(target_path: Path) -> None:
                    "запустите диспетчер ярлыком", target_path, exc)
 
 
+def write_self_update_outcome(result_file: Optional[str], rc: int) -> None:
+    """Записать исход помощника в `result_file` (JSON `{rc, reason, at}`).
+
+    Best-effort и только для диагностики: сбой записи не должен ни ронять
+    помощника, ни менять код возврата (GAP-1779) — иначе человек, у которого
+    самообновление не удалось, ещё и не узнает причину. `result_file is None`
+    (старый вызывающий, тест без результата) — тихий no-op."""
+    if not result_file:
+        return
+    payload = {
+        "rc": int(rc),
+        "reason": RC_REASONS.get(int(rc), "неизвестный исход"),
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    try:
+        Path(result_file).write_text(
+            json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+    except OSError as exc:
+        _log.warning("самообновление диспетчера: не удалось записать исход %s: %s",
+                     result_file, exc)
+
+
 def run_self_update_helper(*, target: str, wait_pid: int,
-                           self_path: Optional[str] = None) -> int:
+                           self_path: Optional[str] = None,
+                           result_file: Optional[str] = None) -> int:
     """Точка входа помощника (`--apply-self-update --target ... --wait-pid ...`).
 
     `self_path` — переопределение источника подмены, только для тестов
-    (штатно — `sys.executable`, реальный путь к ЭТОМУ запущенному exe)."""
+    (штатно — `sys.executable`, реальный путь к ЭТОМУ запущенному exe).
+    `result_file` — файл, куда помощник пишет исход `{rc, reason, at}`
+    (GAP-1779): его читает `standkit_companion.hub_channel.self_update_outcome`
+    и отдаёт в `/api/companion/status`, чтобы окно «Обновления» узнало, ЧЕМ
+    кончилось самообновление, а не висело «Диспетчер обновляется…» вечно."""
+    def _finish(rc: int) -> int:
+        write_self_update_outcome(result_file, rc)
+        return rc
+
     target_path = Path(target)
     src_path = Path(self_path) if self_path else Path(sys.executable)
 
@@ -149,7 +191,7 @@ def run_self_update_helper(*, target: str, wait_pid: int,
     if not _wait_for_exit(wait_pid):
         _log.error("самообновление диспетчера: старый процесс pid=%s не завершился за %.0f с "
                    "— подмена не выполнена", wait_pid, WAIT_EXIT_TIMEOUT_S)
-        return RC_WAIT_TIMEOUT
+        return _finish(RC_WAIT_TIMEOUT)
 
     backup_path = target_path.with_suffix(target_path.suffix + ".old")
     try:
@@ -176,7 +218,7 @@ def run_self_update_helper(*, target: str, wait_pid: int,
         # вовсе без диспетчера. Поднимаем ПРЕЖНЮЮ версию (target не тронут:
         # подмена идёт через временный файл и os.replace).
         _relaunch_previous(target_path)
-        return rc
+        return _finish(rc)
 
     _log.info("самообновление диспетчера: %s подменён, запускаю новую версию", target_path)
     launch_log = target_path.parent / "self_update_launch.log"
@@ -190,7 +232,7 @@ def run_self_update_helper(*, target: str, wait_pid: int,
     except ProcessError as exc:
         _log.error("самообновление диспетчера: подмена выполнена, но запуск %s не удался: "
                    "%s — запустите диспетчер вручную", target_path, exc)
-        return RC_LOCAL_IO
+        return _finish(RC_LOCAL_IO)
 
     _log.info("самообновление диспетчера: завершено успешно")
-    return RC_OK
+    return _finish(RC_OK)

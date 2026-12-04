@@ -460,6 +460,16 @@ body {
   display: none;
 }
 
+/* GAP-1774: диалог подтверждения и оверлеи ДЕЙСТВИЙ рисуются ПОВЕРХ окна
+   «Обновления» (у того тот же .modal-overlay z-index 1000, но он позже в DOM
+   и потому перекрывал их). Действие — поверх информационного окна, не под ним. */
+#confirm-modal-overlay,
+#restart-overlay,
+#install-overlay,
+#elevated-op-overlay {
+  z-index: 1400;
+}
+
 .modal-box {
   width: min(420px, calc(100vw - 32px));
   max-height: calc(100vh - 64px);
@@ -2917,6 +2927,27 @@ button.help-menu-item {
 
 .upd-restart strong {
   color: var(--bpmkit-unknown);
+}
+
+/* GAP-1778: плашка «установке могут понадобиться права администратора» в окне
+   «Обновления» — строка + кнопка перезапуска с повышением. */
+.upd-elevation {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 4px 0 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--bpmkit-unknown);
+  border-left-width: 4px;
+  background: color-mix(in srgb, var(--bpmkit-unknown) 12%, transparent);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.upd-elevation[hidden] {
+  display: none;
 }
 
 /* команда pip для карточки «Диспетчер стендов» в pip-режиме — сам

@@ -1,0 +1,239 @@
+# -*- coding: utf-8 -*-
+"""UX самообновления диспетчера: GAP-1774, GAP-1775, GAP-1776, GAP-1778, GAP-1779.
+
+Пять сцепленных по одним функциям гэпов окна «Обновления» и канала
+`kind=hub`:
+
+- GAP-1774 — подсказка двухшагового «Скачать → Установить» видна, когда есть
+  новая версия, но она ещё не скачана; диалог подтверждения рисуется ПОВЕРХ
+  окна «Обновления» (z-index), а не под ним;
+- GAP-1775 — после ``apply_hub`` любой исход даёт явный оверлей с кнопкой
+  «Проверить», а не молчаливую ошибку в уже закрытом окне;
+- GAP-1776 — у двух путей на ``elevation_required`` один текст совета
+  («перезапустите с правами администратора / обновите установщиком»);
+- GAP-1778 — в окне «Обновления» предупреждение про права администратора и
+  кнопка «Перезапустить с правами администратора»;
+- GAP-1779 — исход помощника самообновления пишется в состояние
+  (``self_update_outcome``) и отдаётся в ``/api/companion/status``, а окно
+  показывает причину с путём к журналу и гасит «Установить» по факту.
+
+UI-тесты — статические (читают web/ и проверяют конкретные ветки через
+``_extract_function``, как ``test_hub_elevation_ui.py``): браузер не
+поднимается. Серверная часть — моками ``spawn_hidden``/``is_alive``.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+import standkit_hub.server as server_module
+from standkit.platform import ProcessError
+from standkit_companion import hub_channel
+from standkit_companion.errors import ChannelError
+from standkit_companion.state import CompanionState
+from standkit_hub import self_update
+from tests.test_companion_releases import FakeCtx
+from tests.test_gap604_updates_badge import _extract_function, _read_js
+
+WEB_DIR = server_module.Path(server_module.__file__).parent / "web"
+
+
+def _read(name: str) -> str:
+    return (WEB_DIR / name).read_text(encoding="utf-8")
+
+
+# ======================================================================================
+# GAP-1774 — подсказка двух шагов и z-index диалога подтверждения
+# ======================================================================================
+def test_installer_note_two_step_hint_visible_when_new_but_not_staged():
+    body = _extract_function(_read_js(), "renderHubRow")
+
+    # При «новая версия есть, но ещё не скачана» подсказка двух шагов видна.
+    assert "HUB_TWO_STEP_HINT" in body
+    assert "installerNote.textContent = HUB_TWO_STEP_HINT" in body
+    # Строка советует именно «Скачать → Установить».
+    assert "«Скачать»" in body and "«Установить»" in body
+
+
+def test_confirm_modal_overlay_z_index_above_updates_window():
+    css = _read("style.css")
+
+    # Диалог подтверждения (и оверлеи действий) — поверх окна «Обновления»
+    # (у того .modal-overlay z-index 1000), не под ним.
+    assert "#confirm-modal-overlay" in css
+    assert "z-index: 1400" in css
+
+
+# ======================================================================================
+# GAP-1775 — после apply_hub любой исход даёт явный оверлей с кнопкой
+# ======================================================================================
+def test_apply_hub_error_shows_overlay_with_check_button_not_silent_error():
+    body = _extract_function(_read_js(), "applyHubFlow")
+
+    # Ошибка/обрыв ответа — оверлей с кнопкой «Проверить», а не запись в
+    # errorEl уже закрытого окна.
+    assert "showInstallOverlay(" in body
+    assert '"Проверить"' in body
+    assert "window.location.reload()" in body
+    assert "closeUpdatesDialog()" in body
+
+
+def test_wait_for_hub_restart_deadline_reads_reason_and_offers_check():
+    body = _extract_function(_read_js(), "waitForHubRestart")
+
+    assert "readHubSelfUpdateReason()" in body
+    assert '"Проверить"' in body
+    assert "window.location.reload()" in body
+
+    reason_body = _extract_function(_read_js(), "readHubSelfUpdateReason")
+    assert 'apiGet("/api/companion/status")' in reason_body
+    assert "self_update_outcome" in reason_body
+
+
+# ======================================================================================
+# GAP-1776 — единый текст совета elevation_required
+# ======================================================================================
+def test_ensure_target_writable_raises_unified_elevation_advice(tmp_path):
+    # `target.parent` — файл, а не каталог: проба записи падает, поднимается
+    # typed-отказ с ЕДИНЫМ советом.
+    not_a_dir = tmp_path / "notadir"
+    not_a_dir.write_text("x", encoding="utf-8")
+    target = not_a_dir / "hub.exe"
+
+    with pytest.raises(ChannelError) as excinfo:
+        hub_channel._ensure_target_writable(target)
+
+    assert excinfo.value.kind == "elevation_required"
+    assert hub_channel.ELEVATION_ADVICE in str(excinfo.value)
+
+
+def test_apply_self_update_elevation_uses_unified_advice(tmp_path, monkeypatch):
+    state = CompanionState(tmp_path / "companion-state.json")
+    src = tmp_path / "staged" / "bpmkit-hub-0.15.0.exe"
+    src.parent.mkdir(parents=True, exist_ok=True)
+    src.write_bytes(b"MZ" + b"\x00" * 128)
+    state.hub["staged"] = {
+        "version": "0.15.0",
+        "path": str(src),
+        "filename": src.name,
+        "sha256": "00" * 32,
+        "sidecar": {"kind": "hub"},
+    }
+    binary = tmp_path / "hub" / "bpmkit-hub.exe"
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    ctx = FakeCtx(workdir=str(tmp_path / "companion"), binary_path=str(binary))
+
+    monkeypatch.setattr(hub_channel, "is_frozen_hub", lambda: True)
+    monkeypatch.setattr(hub_channel.signature, "decode_pubkey", lambda raw: b"pk")
+    monkeypatch.setattr(hub_channel.signature, "verify_artifact",
+                        lambda *a, **k: {"key_id": "k"})
+    monkeypatch.setattr(hub_channel.sys, "executable", str(binary))
+
+    def _refuse(cmd, cwd, log_path, env=None):
+        cause = OSError("The requested operation requires elevation")
+        cause.winerror = hub_channel.ELEVATION_WINERROR
+        raise ProcessError("не удалось запустить") from cause
+
+    monkeypatch.setattr(hub_channel, "spawn_hidden", _refuse)
+
+    with pytest.raises(ChannelError) as excinfo:
+        hub_channel.apply_self_update(state, ctx)
+
+    assert excinfo.value.kind == "elevation_required"
+    assert hub_channel.ELEVATION_ADVICE in str(excinfo.value)
+
+
+# ======================================================================================
+# GAP-1778 — предупреждение про права администратора + кнопка перезапуска
+# ======================================================================================
+def test_updates_window_has_elevation_warning_and_restart_button():
+    html = _read("index.html")
+
+    assert 'id="upd-elevation-warning"' in html
+    assert 'id="upd-elevation-restart-btn"' in html
+    assert "Для установки обновлений могут потребоваться права администратора." in html
+    assert "Перезапустить с правами администратора" in html
+
+
+def test_updates_elevation_restart_button_wired_to_elevated_restart():
+    js = _read_js()
+    setup = _extract_function(js, "setupElevation")
+    assert 'id="upd-elevation-restart-btn"' in setup
+    assert "restartElevatedFlow(updElevationBtn)" in setup
+
+    render = _extract_function(js, "renderUpdatesElevationWarning")
+    assert "data.elevated === false && data.can_restart" in render
+    assert "banner.hidden = !(" in render
+
+
+# ======================================================================================
+# GAP-1779 — исход помощника в состояние и в UI
+# ======================================================================================
+@pytest.mark.parametrize(
+    "wait_alive,expected_rc",
+    [(False, self_update.RC_OK), (True, self_update.RC_WAIT_TIMEOUT)],
+)
+def test_self_update_outcome_written_to_result_file(tmp_path, monkeypatch,
+                                                    wait_alive, expected_rc):
+    target = tmp_path / "bpmkit-hub.exe"
+    target.write_bytes(b"OLD")
+    helper_src = tmp_path / "new" / "hub.exe"
+    helper_src.parent.mkdir(parents=True, exist_ok=True)
+    helper_src.write_bytes(b"NEW")
+    monkeypatch.setattr(self_update, "is_alive", lambda pid: wait_alive)
+    if wait_alive:
+        monkeypatch.setattr(self_update, "WAIT_EXIT_TIMEOUT_S", 0.05)
+        monkeypatch.setattr(self_update, "WAIT_EXIT_POLL_S", 0.01)
+    monkeypatch.setattr(self_update, "spawn_hidden", lambda *a, **k: 555)
+
+    result_file = tmp_path / "hub_self_update_result.json"
+    rc = self_update.run_self_update_helper(
+        target=str(target), wait_pid=42, self_path=str(helper_src),
+        result_file=str(result_file))
+
+    assert rc == expected_rc
+    data = json.loads(result_file.read_text(encoding="utf-8"))
+    assert data["rc"] == expected_rc
+    assert data["reason"] == self_update.RC_REASONS[expected_rc]
+    assert "at" in data
+
+
+def test_hub_status_exposes_self_update_outcome(tmp_path):
+    state = CompanionState(tmp_path / "companion-state.json")
+    result_file = tmp_path / "hub_self_update_result.json"
+    result_file.write_text(
+        json.dumps({"rc": 2, "reason": "нет прав администратора",
+                    "at": "2026-12-04T10:00:00Z"}),
+        encoding="utf-8")
+    state.hub["self_update_launched"] = {
+        "pid": 1,
+        "result": str(result_file),
+        "log": str(tmp_path / "hub_self_update.log"),
+    }
+
+    status = hub_channel.hub_status(state)
+
+    assert status["self_update_outcome"] == {
+        "rc": 2, "reason": "нет прав администратора", "at": "2026-12-04T10:00:00Z"}
+
+    # Без файла исхода — None (не «завис»).
+    state.hub["self_update_launched"] = {"pid": 1, "result": str(tmp_path / "нет.json")}
+    assert hub_channel.self_update_outcome(state) is None
+
+
+def test_render_hub_row_and_actions_reflect_self_update_outcome():
+    js = _read_js()
+
+    hub = _extract_function(js, "renderHubRow")
+    assert "self_update_outcome" in hub
+    assert 'byId("upd-hub-selfupdate-fail")' in hub
+    assert 'byId("upd-hub-selfupdate-fail-text")' in hub
+    assert 'byId("upd-hub-installer-btn")' in hub
+    # «Диспетчер обновляется…» прячется, когда исход известен и он — отказ.
+    assert "selfUpdateFailed" in hub
+
+    actions = _extract_function(js, "updateCompanionActions")
+    assert "hubSelfUpdateFailed" in actions
+    assert 'action === "apply_hub" && hubSelfUpdateFailed' in actions
