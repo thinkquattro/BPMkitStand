@@ -2931,9 +2931,15 @@
     if (elevatedOpOverlayCloseBtn) elevatedOpOverlayCloseBtn.addEventListener("click", hideElevatedOpOverlay);
     setupStandElevationError();
     setupAboutElevation();
-    // GAP-1778: кнопка «Перезапустить с правами администратора» в окне
-    // «Обновления» — тот же сценарий перезапуска с повышением, что у щита и
-    // «О программе» (перезапуск → повторная установка по кнопке).
+    setupUpdatesElevation();
+  }
+
+  // GAP-1778: кнопка «Перезапустить с правами администратора» в окне
+  // «Обновления» — тот же сценарий перезапуска с повышением, что у щита и
+  // «О программе» (перезапуск → повторная установка по кнопке). Отдельная
+  // функция, а не кусок длинного setupElevation: тест достаёт её целиком
+  // через `_extract_function`, не упираясь в обрезку большой функции.
+  function setupUpdatesElevation() {
     const updElevationBtn = document.getElementById("upd-elevation-restart-btn");
     if (updElevationBtn) {
       updElevationBtn.addEventListener("click", () => restartElevatedFlow(updElevationBtn));

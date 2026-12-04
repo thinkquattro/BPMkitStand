@@ -159,8 +159,8 @@ def test_updates_window_has_elevation_warning_and_restart_button():
 
 def test_updates_elevation_restart_button_wired_to_elevated_restart():
     js = _read_js()
-    setup = _extract_function(js, "setupElevation")
-    assert 'id="upd-elevation-restart-btn"' in setup
+    setup = _extract_function(js, "setupUpdatesElevation")
+    assert 'document.getElementById("upd-elevation-restart-btn")' in setup
     assert "restartElevatedFlow(updElevationBtn)" in setup
 
     render = _extract_function(js, "renderUpdatesElevationWarning")
