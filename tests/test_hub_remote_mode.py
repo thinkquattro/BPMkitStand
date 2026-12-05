@@ -766,3 +766,39 @@ class TestGap1486TokenCliTimeouts:
         web = Path(server_module.__file__).parent / "web"
         js = (web / "app.js").read_text(encoding="utf-8")
         assert "Создаю токен" in js
+
+
+def test_autostart_without_token_caches_negative_answer_and_warns_once(tmp_path):
+    """Без токена холодный CLI не запускается на каждом старте хаба; WARNING один раз."""
+    cfg = _cfg(tmp_path, remote_autostart=True)
+    calls = []
+
+    def runner(argv, env=None, timeout=0):
+        calls.append(argv)
+        return 1, "", ""
+
+    kw = dict(cli_resolver=lambda: CLI, cli_runner=runner, probe=lambda h, p: None)
+    first = rm.autostart(cfg, **kw)
+    assert first and "remote-token" in first and len(calls) == 1
+    rm.invalidate_token_cache()
+    assert rm.autostart(cfg, **kw) is None          # предупреждали -- молчим
+    rm.invalidate_token_cache()
+    assert rm.autostart(cfg, **kw) is None
+    assert len(calls) == 1                          # CLI больше не запускался
+
+
+def test_token_generation_invalidates_negative_autostart_cache(tmp_path):
+    cfg = _cfg(tmp_path, remote_autostart=True)
+    w = _World()
+    state = {"rc": 1}
+
+    def runner(argv, env=None, timeout=0):
+        return (0, "", "") if "--generate" in argv else (state["rc"], "", "")
+
+    kw = dict(cli_resolver=lambda: CLI, cli_runner=runner, spawn=w.spawn,
+              alive=lambda p: p in w.alive_pids, probe=lambda h, p: w.health,
+              sleep=lambda s: None, startup_wait=0.5)
+    assert rm.autostart(cfg, **kw)
+    controller = rm.RemoteModeController(cfg, **kw)
+    ok, _msg = controller.generate_token()
+    assert ok and controller._read_absent_marker() is None

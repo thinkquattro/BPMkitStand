@@ -778,6 +778,10 @@ class CompanionRunner:
         которая тут ни при чём и обязана продолжать тикать (мало ли, издатель снимет
         флаг с этой версии или выпустит другую, без него).
         """
+        try:
+            releases.prune_stale_installer_staged(self._state, session.ctx)
+        except Exception:  # noqa: BLE001 - уборка записи не должна ронять цикл
+            pass
         mode = _update_mode(settings)
         # CLI из задачи Планировщика мог уже поставить версию или пометить её плохой:
         # проверка считает «есть ли обновление» по свежему состоянию, а не по памяти.
@@ -1430,6 +1434,10 @@ class CompanionRunner:
             return
         if self.is_running():
             return
+        try:
+            hub_channel.prune_stale_staged_hub(self._state)
+        except Exception:  # noqa: BLE001 - уборка записи не должна ронять старт
+            pass
         settings = self.settings()
         now = self._monotonic()
         for cycle in CYCLES:

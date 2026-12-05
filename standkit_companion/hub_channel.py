@@ -406,11 +406,43 @@ def stage_hub(client, state, ctx, version: str = LATEST) -> dict:
     return out
 
 
-def staged_hub_info(state) -> Optional[dict]:
-    """Подготовленный диспетчер (без сайдкара), или `None`, если записи нет
-    либо файл с диска исчез — симметрично `releases.staged_installer_info`."""
+def _staged_not_newer(record) -> bool:
+    """Подготовленная версия не новее запущенной (уже установлена): применять нечего.
+
+    Версия записи неизвестна или не числовая — «не новее» не утверждаем."""
+    version = str((record or {}).get("version") or "").strip()
+    if not version or not is_numeric_version(version):
+        return False
+    return compare_versions(version, _standkit_version) <= 0
+
+
+def prune_stale_staged_hub(state) -> bool:
+    """Снять запись `hub.staged` (и удалить файл стейджинга), если её версия не новее
+    запущенной: иначе кнопка «Установить» подменяла бы exe той же версией и зря
+    перезапускала диспетчер. Возвращает `True`, если запись снята."""
     record = state.hub.get("staged")
-    if not isinstance(record, dict):
+    if not isinstance(record, dict) or not _staged_not_newer(record):
+        return False
+    path = str(record.get("path") or "")
+    if path:
+        try:
+            Path(path).unlink()
+        except OSError:
+            pass
+    state.hub["staged"] = None
+    try:
+        state.save()
+    except OSError:
+        pass
+    return True
+
+
+def staged_hub_info(state) -> Optional[dict]:
+    """Подготовленный диспетчер (без сайдкара), или `None`, если записи нет,
+    её версия не новее запущенной, либо файл с диска исчез — симметрично
+    `releases.staged_installer_info`."""
+    record = state.hub.get("staged")
+    if not isinstance(record, dict) or _staged_not_newer(record):
         return None
     path = str(record.get("path") or "")
     if not path or not Path(path).is_file():
@@ -426,6 +458,7 @@ def hub_status(state) -> dict:
     больше запущенной `current`) — UI прячет кнопку «Установить», когда
     ставить нечего, вместо того чтобы решать это на глаз по наличию `staged`.
     """
+    prune_stale_staged_hub(state)
     staged = staged_hub_info(state)
     known_latest = state.hub.get("known_latest")
     update_available = bool(staged) or (
@@ -574,11 +607,12 @@ def apply_self_update(state, ctx) -> dict:
             kind="self_update_unsupported",
         )
     hub = state.hub
+    prune_stale_staged_hub(state)
     record = hub.get("staged")
     if not isinstance(record, dict) or not record.get("path"):
         raise ChannelError(
-            "Подготовленного диспетчера нет — сначала выполните проверку и подготовку "
-            "обновления",
+            "Подготовленного диспетчера нет (или он не новее установленного) — "
+            "сначала выполните проверку и подготовку обновления",
             kind="nothing_staged",
         )
     src = Path(record["path"])

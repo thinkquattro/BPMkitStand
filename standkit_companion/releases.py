@@ -1978,6 +1978,36 @@ def _launched_recently(launched_at, now_iso: Optional[str]) -> bool:
     return 0 <= (now - started).total_seconds() <= INSTALLER_RUNNING_WINDOW_SEC
 
 
+def prune_stale_installer_staged(state, ctx) -> bool:
+    """Снять `installer_staged`, если его версия не новее установленной, и удалить файл
+    стейджинга. Без этого после установки запись жила вечно, и сервер на каждом выходе
+    MCP запускал «триггер выхода» ради уже установленной версии. Установленная версия —
+    `_current_version` (состояние канала либо `manifest.json` поставки, что новее).
+    Возвращает `True`, если запись снята."""
+    rel = state.releases
+    record = rel.get("installer_staged")
+    if not isinstance(record, dict):
+        return False
+    version = str(record.get("version") or "").strip()
+    installed = _current_version(state, ctx)
+    if (not version or not installed or not is_numeric_version(version)
+            or not is_numeric_version(installed)
+            or compare_versions(version, installed) > 0):
+        return False
+    path = str(record.get("path") or "")
+    if path:
+        try:
+            Path(path).unlink()
+        except OSError:
+            pass
+    rel["installer_staged"] = None
+    try:
+        state.save()
+    except OSError:
+        pass
+    return True
+
+
 def staged_installer_info(state) -> Optional[dict]:
     """Карточка подготовленного установщика для UI/CLI — сайдкар наружу не отдаётся
     (симметрично `staged_info` выше)."""
@@ -2015,6 +2045,7 @@ def apply_installer(state, ctx, *, target: Optional[str] = None,
     останавливает и поднимает хаб и обновляет MCP/скиллы —
     канал здесь его только ЗАПУСКАЕТ, дальше это ответственность установщика."""
     rel = state.releases
+    prune_stale_installer_staged(state, ctx)
     record = rel.get("installer_staged")
     if not isinstance(record, dict) or not record.get("path"):
         raise ChannelError(
