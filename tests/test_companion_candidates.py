@@ -215,7 +215,7 @@ def test_default_run_goes_through_run_console(monkeypatch):
 
         return _P()
 
-    monkeypatch.setattr(candidates, "run_console", _fake_run_console)
+    monkeypatch.setattr(candidates, "run_console_tree", _fake_run_console)
     rc, out, _err = candidates._default_run(["bpmkit.exe", "setup", "outbox-flush"])
 
     assert rc == 0

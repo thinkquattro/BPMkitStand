@@ -236,7 +236,7 @@ def test_apply_skills_calls_cli_per_client_and_writes_marker(env, monkeypatch):
         client_name = cmd[cmd.index("skills-install") + 1]
         return _Proc(ok=(client_name != "vscode"))
 
-    monkeypatch.setattr(skills_channel, "run_console", _fake_run_console)
+    monkeypatch.setattr(skills_channel, "run_console_tree", _fake_run_console)
 
     result = skills_channel.apply_skills(state, ctx)
 
@@ -269,7 +269,7 @@ def test_apply_skills_all_failed_marks_error_without_raising(env, monkeypatch):
         stdout = json.dumps({"ok": False, "error": "boom"})
         stderr = ""
 
-    monkeypatch.setattr(skills_channel, "run_console", lambda cmd, **kw: _Proc())
+    monkeypatch.setattr(skills_channel, "run_console_tree", lambda cmd, **kw: _Proc())
 
     result = skills_channel.apply_skills(state, ctx)
     assert result["error"] is not None
@@ -292,7 +292,7 @@ def test_install_summary_lite_does_not_invoke_cli(env, monkeypatch):
     def _boom(*a, **k):
         raise AssertionError("install_summary_lite не должен запускать процессы")
 
-    monkeypatch.setattr(skills_channel, "run_console", _boom)
+    monkeypatch.setattr(skills_channel, "run_console_tree", _boom)
     monkeypatch.setattr(skills_channel, "read_runtime_marker",
                         lambda: {"binary": ctx.binary_path})
 
@@ -316,7 +316,7 @@ class TestGap1019CliColdStart:
         def _hang(cmd, **kwargs):
             raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
 
-        monkeypatch.setattr(skills_channel, "run_console", _hang)
+        monkeypatch.setattr(skills_channel, "run_console_tree", _hang)
 
         with pytest.raises(ChannelError) as info:
             skills_channel._run_cli_json(["BPMkit.exe"], ["setup", "detect-clients"])
