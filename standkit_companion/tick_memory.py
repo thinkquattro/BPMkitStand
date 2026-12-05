@@ -23,7 +23,8 @@
   `context_starting`) — ключ или поставка могли появиться вне диспетчера, — или
   не-retriable отказом (блокировка живёт только в памяти сессии, перезапуск — штатная
   новая попытка), или ошибкой без класса;
-* срок истёк, либо запись «из будущего» (часы перевели назад) — не верим ей.
+* срок истёк, либо запись «из будущего» (часы перевели назад) или с нечисловым
+  моментом (NaN/inf) — не верим ей.
 
 Retriable-отказ бэкенда (`offline`, `http_error`, …) откладывается так же, как успех:
 работающий хаб после такого отказа тоже ждёт полный интервал, и перезапуск не должен
@@ -33,6 +34,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import tempfile
 from pathlib import Path
@@ -158,6 +160,10 @@ def remaining(entry, fingerprint_value: str, interval: float, now: float) -> Opt
         interval = float(interval)
         now = float(now)
     except (TypeError, ValueError):
+        return None
+    # NaN/inf (битый или подделанный файл: `json` честно читает `NaN`) -- не верим:
+    # сравнения с NaN ложны, и цикл без этой проверки не наступил бы НИКОГДА.
+    if not all(math.isfinite(value) for value in (at, interval, now)):
         return None
     if at > now + _CLOCK_SKEW_SEC:
         return None

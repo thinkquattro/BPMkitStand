@@ -1394,7 +1394,9 @@ def _restarted(tmp_path, settings, *, wall: float, resolver=None):
     second = make_runner(tmp_path, settings, clock=clock, context_resolver=counting,
                          wallclock=lambda: wall)
     second._loop = lambda: None
+    assert not runner.environment_disabled(), "start() выключен переменной -- тест невалиден"
     second.start()
+    assert second._thread is not None, "start() не отработал -- сроки не проверены"
     second.stop(timeout=1.0)
     delays = {cycle: second._runtime[cycle].deadline - clock() for cycle in runner.CYCLES}
     return delays, calls
@@ -1430,13 +1432,17 @@ def test_restart_does_not_repeat_recent_ticks_without_launching_cli(tmp_path, mo
     assert late["releases"] == pytest.approx(86400 - 1801)
 
 
-def test_restart_ticks_at_once_when_cli_hub_version_or_settings_changed(tmp_path,
-                                                                      monkeypatch):
-    """Смена окружения отменяет память о тиках: тик сразу после старта.
+@pytest.mark.parametrize("change", ["cli_file", "hub_version", "settings", "clock_back",
+                                    "nan_moment"])
+def test_restart_ticks_at_once_when_environment_changed_or_memory_untrusted(tmp_path,
+                                                                           monkeypatch, change):
+    """Смена окружения или недостоверная запись отменяют память о тиках: тик сразу.
 
     Новая версия BPMkit (тот же путь, другой размер/mtime файла CLI), новая версия
-    диспетчера и правка настроек канала могут поменять лицензионную картину и пути
-    поставки — откладывать тик по записи, сделанной при другом окружении, нельзя.
+    диспетчера и правка настроек канала (адрес бэкенда) могут поменять лицензионную
+    картину и пути поставки -- откладывать тик по записи другого окружения нельзя. Запись
+    «из будущего» (часы перевели назад) и нечисловой момент (NaN в файле) -- не верим:
+    иначе цикл ждал бы часами или не наступил бы никогда.
     """
     log: list = []
     patch_cycles(monkeypatch, log)
@@ -1446,24 +1452,29 @@ def test_restart_ticks_at_once_when_cli_hub_version_or_settings_changed(tmp_path
     settings = settings_all_on(mcp_cli=str(cli))
     make_runner(tmp_path, settings, wallclock=lambda: WALL_T0).run_due()
 
+    # Контроль: при том же окружении тик отложен -- иначе проверка ниже ничего не доказывает.
     same, _ = _restarted(tmp_path, settings, wall=WALL_T0 + 60)
     assert same["patterns"] == pytest.approx(1800 - 60)
 
-    cli.write_bytes(b"MZ-1.5.111 (new build)")
-    changed_cli, calls = _restarted(tmp_path, settings, wall=WALL_T0 + 60)
-    assert all(delay == pytest.approx(0.0) for delay in changed_cli.values()), changed_cli
-    assert calls == [], "сам старт контекст не резолвит — только первый тик"
+    wall = WALL_T0 + 60
+    if change == "cli_file":
+        cli.write_bytes(b"MZ-1.5.111 (new build)")
+    elif change == "hub_version":
+        monkeypatch.setattr(runner, "_hub_version", "99.0.0")
+    elif change == "settings":
+        settings = settings_all_on(mcp_cli=str(cli), backend_url="https://other.example")
+    elif change == "clock_back":
+        wall = WALL_T0 - 3600
+    else:
+        memo_path = tmp_path / "companion-ticks.json"
+        memo = json.loads(memo_path.read_text(encoding="utf-8"))
+        for entry in memo["cycles"].values():
+            entry["at"] = float("nan")
+        memo_path.write_text(json.dumps(memo), encoding="utf-8")
 
-    make_runner(tmp_path, settings, wallclock=lambda: WALL_T0).run_due()
-    monkeypatch.setattr(runner, "_hub_version", "99.0.0")
-    changed_hub, _ = _restarted(tmp_path, settings, wall=WALL_T0 + 60)
-    assert changed_hub["patterns"] == pytest.approx(0.0)
-
-    monkeypatch.undo()
-    patch_cycles(monkeypatch, log)
-    other = settings_all_on(mcp_cli=str(cli), backend_url="https://other.example")
-    changed_settings, _ = _restarted(tmp_path, other, wall=WALL_T0 + 60)
-    assert changed_settings["patterns"] == pytest.approx(0.0)
+    delays, calls = _restarted(tmp_path, settings, wall=wall)
+    assert all(delay == pytest.approx(0.0) for delay in delays.values()), (change, delays)
+    assert calls == [], "сам старт контекст не резолвит -- только первый тик"
 
 
 def test_restart_retries_at_once_after_context_or_non_retriable_failure(tmp_path,
