@@ -548,15 +548,9 @@ def main(argv: list[str] | None = None) -> int:
         help="pid процесса, чьего выхода нужно дождаться перед подменой (только с "
              "--apply-self-update)",
     )
-    parser.add_argument(
-        "--result-file",
-        default=None,
-        help=(
-            "файл, куда помощник пишет исход самообновления {rc, reason, at} "
-            "(только с --apply-self-update) — внутренний флаг, которым канал "
-            "передаёт помощнику путь исхода для окна «Обновления»"
-        ),
-    )
+    # `--result-file` здесь ОДИН: тот же флаг, что объявлен выше для elevated-op
+    # (файл исхода операции с правами). Помощник самообновления пишет в него же
+    # свой исход {rc, reason, at} — см. self_update.run_self_update_helper.
     args = parser.parse_args(argv)
 
     # Лог поднимаем ПЕРВЫМ делом после разбора аргументов — до mutex/bind/
