@@ -743,3 +743,17 @@ def test_warn_if_run_dir_outside_profile_silent_when_inside_home(tmp_path, monke
 
     captured = capsys.readouterr()
     assert captured.err == ""
+
+
+def test_hub_parser_builds_without_duplicate_options(capsys):
+    """Регрессия 0.12.33: `--result-file` был объявлен дважды -> argparse падал
+    ArgumentError на построении парсера, диспетчер не стартовал вовсе. Любой будущий
+    дубль опции ловится здесь: `--help` обязан дойти до чистого SystemExit(0), а все
+    режимы с общим `--result-file` — разобраться без конфликта."""
+    with pytest.raises(SystemExit) as exc:
+        hub_main.main(["--help"])
+    assert exc.value.code == 0
+    out = capsys.readouterr().out
+    for flag in ("--result-file", "--elevated-op", "--apply-self-update",
+                 "--initiator-sid", "--takeover"):
+        assert out.count(flag) >= 1, flag
