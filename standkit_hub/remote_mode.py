@@ -95,6 +95,9 @@ _TOKEN_CLI_TIMEOUT_S = 30.0
 #: «не удалось» вводит в заблуждение, поэтому ждём заведомо дольше холодного старта (17,5 с на
 #: медленном госте). Страница на это время показывает, что идёт работа.
 _TOKEN_WRITE_CLI_TIMEOUT_S = 90.0
+#: Файл-метка «токена нет» в каталоге запуска: переживает перезапуск диспетчера, чтобы
+#: автозапуск не гонял холодный ``BPMkit.exe setup remote-token --status`` на каждом старте.
+_TOKEN_ABSENT_FILE_NAME = "remote-token-absent.json"
 _TOKEN_CACHE: dict = {}
 _TOKEN_CACHE_LOCK = threading.Lock()
 
@@ -301,6 +304,36 @@ class RemoteModeController:
     def _state_file(self) -> Path:
         return self.config.resolve_run_dir() / _PID_FILE_NAME
 
+    def _absent_marker(self) -> Path:
+        return self.config.resolve_run_dir() / _TOKEN_ABSENT_FILE_NAME
+
+    def _read_absent_marker(self) -> Optional[dict]:
+        """Запись «токена нет» для ТЕКУЩЕЙ ссылки, или ``None``."""
+        try:
+            data = json.loads(self._absent_marker().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        ref = str(self.config.remote_token_ref or "").strip()
+        if isinstance(data, dict) and data.get("ref") == ref:
+            return data
+        return None
+
+    def _write_absent_marker(self, *, warned: bool = False) -> None:
+        try:
+            path = self._absent_marker()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({
+                "ref": str(self.config.remote_token_ref or "").strip(),
+                "warned": bool(warned)}), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _clear_absent_marker(self) -> None:
+        try:
+            self._absent_marker().unlink()
+        except OSError:
+            pass
+
     def _log_file(self) -> Path:
         base = Path(self.config.log_dir) if self.config.log_dir else Path.home() / ".standkit" / "logs"
         return base / _LOG_FILE_NAME
@@ -381,6 +414,11 @@ class RemoteModeController:
             present = bool(_default_has_secret(ref))
         with _TOKEN_CACHE_LOCK:
             _TOKEN_CACHE[key] = (now, present)
+        if fresh:
+            if present:
+                self._clear_absent_marker()
+            elif rc in (0, 1):
+                self._write_absent_marker(warned=bool((self._read_absent_marker() or {}).get("warned")))
         return present
 
     def set_token(self, value: str) -> tuple:
@@ -400,6 +438,7 @@ class RemoteModeController:
             list(cli) + ["setup", "remote-token", "--from-env", TOKEN_ENV_VAR, "--ref", ref, "--force"],
             {TOKEN_ENV_VAR: str(value)}, _TOKEN_WRITE_CLI_TIMEOUT_S)
         invalidate_token_cache()
+        self._clear_absent_marker()
         if rc == 0:
             return True, "Токен сохранён в хранилище секретов BPMkit."
         return False, _cli_error_text(out, err)
@@ -421,6 +460,7 @@ class RemoteModeController:
             argv.append("--force")
         rc, out, err = self._cli_runner(argv, None, _TOKEN_WRITE_CLI_TIMEOUT_S)
         invalidate_token_cache()
+        self._clear_absent_marker()
         if rc == 0:
             return True, "Токен создан и сохранён в хранилище секретов BPMkit."
         return False, _cli_error_text(out, err)
@@ -599,8 +639,20 @@ def autostart(config: HubConfig, **kwargs) -> Optional[str]:
     try:
         if controller._live_pid() is not None:
             return None
+        marker = controller._read_absent_marker()
+        if marker is not None:
+            # Токена нет с прошлого раза: холодный запуск CLI ради того же ответа не нужен.
+            # Предупреждаем один раз; метку снимает «Задать/Сгенерировать токен» либо
+            # ручной запуск удалённого режима, если токен появился.
+            if marker.get("warned"):
+                return None
+            controller._write_absent_marker(warned=True)
+            return ("токен удалённого режима не задан — автозапуск пропущен "
+                    "(задайте токен в настройках удалённого режима)")
         controller.start()
     except RemoteModeError as exc:
+        if controller._read_absent_marker() is not None:
+            controller._write_absent_marker(warned=True)   # это и есть единственный WARNING
         return str(exc)
     except Exception as exc:  # noqa: BLE001 - автозапуск не роняет диспетчер
         return f"{type(exc).__name__}: {exc}"

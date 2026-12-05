@@ -237,3 +237,39 @@ def test_render_hub_row_and_actions_reflect_self_update_outcome():
     actions = _extract_function(js, "updateCompanionActions")
     assert "hubSelfUpdateFailed" in actions
     assert 'action === "apply_hub" && hubSelfUpdateFailed' in actions
+
+
+def _stage_hub_record(state, tmp_path, version):
+    exe = tmp_path / "BPMkit-hub.exe"
+    exe.write_bytes(b"MZ")
+    state.hub["staged"] = {"version": version, "path": str(exe), "sidecar": {}}
+    return exe
+
+
+def test_hub_status_drops_staged_not_newer_than_running(tmp_path, monkeypatch):
+    """Подготовленная версия <= запущенной снимается, кнопка «Установить» не показывается."""
+    monkeypatch.setattr(hub_channel, "_standkit_version", "0.12.32")
+    state = CompanionState(tmp_path / "companion-state.json")
+    exe = _stage_hub_record(state, tmp_path, "0.12.32")
+
+    status = hub_channel.hub_status(state)
+
+    assert status["staged"] is None and status["update_available"] is False
+    assert state.hub["staged"] is None
+    assert not exe.exists()
+
+    exe = _stage_hub_record(state, tmp_path, "0.12.33")
+    status = hub_channel.hub_status(state)
+    assert status["staged"]["version"] == "0.12.33" and status["update_available"] is True
+
+
+def test_apply_self_update_refuses_staged_not_newer(tmp_path, monkeypatch):
+    monkeypatch.setattr(hub_channel, "_standkit_version", "0.12.32")
+    monkeypatch.setattr(hub_channel, "is_frozen_hub", lambda: True)
+    state = CompanionState(tmp_path / "companion-state.json")
+    _stage_hub_record(state, tmp_path, "0.12.31")
+
+    with pytest.raises(ChannelError) as exc:
+        hub_channel.apply_self_update(state, FakeCtx(workdir=str(tmp_path)))
+
+    assert exc.value.kind == "nothing_staged"

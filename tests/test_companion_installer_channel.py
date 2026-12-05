@@ -339,3 +339,38 @@ def test_apply_installer_detaches_from_frozen_parent_environment(env, monkeypatc
         assert "_PYI_ARCHIVE_FILE" not in child and "_MEIPASS2" not in child
     else:
         assert launched["env"] is None, "из исходников — окружение как есть"
+
+
+# --------------------------------------------------------------------------------------
+# Подготовленный установщик не новее установленной версии снимается
+# --------------------------------------------------------------------------------------
+
+
+def test_prune_stale_installer_staged_drops_record_and_file(env):
+    """Запись о версии, которая уже стоит, снимается вместе с файлом стейджинга."""
+    state, ctx = env
+    staged = _staging(ctx)
+    staged.mkdir(parents=True, exist_ok=True)
+    exe = staged / "installer.exe"
+    exe.write_bytes(b"MZ")
+    state.releases["installer_staged"] = {"version": ctx.mcp_version, "path": str(exe)}
+
+    assert releases.prune_stale_installer_staged(state, ctx) is True
+
+    assert state.releases["installer_staged"] is None
+    assert not exe.exists()
+    assert releases.installer_status(state)["staged"] is None
+
+
+def test_prune_stale_installer_staged_keeps_newer_version(env):
+    state, ctx = env
+    staged = _staging(ctx)
+    staged.mkdir(parents=True, exist_ok=True)
+    exe = staged / "installer.exe"
+    exe.write_bytes(b"MZ")
+    state.releases["installer_staged"] = {"version": "0.301.0", "path": str(exe)}
+
+    assert releases.prune_stale_installer_staged(state, ctx) is False
+
+    assert state.releases["installer_staged"]["version"] == "0.301.0"
+    assert exe.exists()
