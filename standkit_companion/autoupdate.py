@@ -103,12 +103,12 @@ from __future__ import annotations
 import json
 import os
 import time
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 from standkit.platform import is_alive
+from standkit.tempfiles import EXCLUSIVE_ATTEMPTS, create_exclusive
 
 from . import fsutil, mcp_mutex, releases
 from .errors import ChannelError, CompanionError
@@ -439,9 +439,9 @@ def self_relocate_active(binary_path) -> bool:
     return not mcp_mutex.pinned_server_running()
 
 
-#: Сколько имён пробует проба записи каталога установки. Повтор нужен только при совпадении
-#: имени (`FileExistsError`) — с `uuid4` практически невозможном; отказ в доступе — сразу «нет».
-WRITE_PROBE_ATTEMPTS = 3
+#: Сколько имён пробует проба записи каталога установки (`standkit.tempfiles`): повтор — только
+#: при совпадении имени; отказ в доступе — сразу «нет».
+WRITE_PROBE_ATTEMPTS = EXCLUSIVE_ATTEMPTS
 WRITE_PROBE_PREFIX = ".bpmkit-write-probe-"
 
 
@@ -454,8 +454,9 @@ def install_dir_writable(binary_path) -> bool:
     НЕ через `tempfile.mkstemp`: на Windows он принимает `PermissionError` за «имя занято
     каталогом» и перебирает имена до `os.TMP_MAX` (2 147 483 647 у UCRT) — в каталоге без
     права записи (установка «для всех пользователей» в Program Files) это бесконечный цикл
-    на 100 % ядра. Здесь — не больше `WRITE_PROBE_ATTEMPTS` попыток `O_CREAT|O_EXCL`;
-    любой отказ, кроме совпадения имени, — сразу «нет».
+    на 100 % ядра. Здесь — `standkit.tempfiles.create_exclusive`: не больше
+    `WRITE_PROBE_ATTEMPTS` попыток `O_CREAT|O_EXCL`; любой отказ, кроме совпадения имени, —
+    сразу «нет».
     """
     text = str(binary_path or "").strip()
     if not text:
@@ -466,24 +467,19 @@ def install_dir_writable(binary_path) -> bool:
             return False
     except OSError:
         return False
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-    for _ in range(WRITE_PROBE_ATTEMPTS):
-        name = directory / (WRITE_PROBE_PREFIX + uuid.uuid4().hex)
+    try:
+        fd, name = create_exclusive(directory, prefix=WRITE_PROBE_PREFIX,
+                                    attempts=WRITE_PROBE_ATTEMPTS)
+    except OSError:
+        return False
+    try:
+        os.close(fd)
+    finally:
         try:
-            fd = os.open(str(name), flags, 0o600)
-        except FileExistsError:
-            continue
+            os.unlink(name)
         except OSError:
-            return False
-        try:
-            os.close(fd)
-        finally:
-            try:
-                os.unlink(str(name))
-            except OSError:
-                pass
-        return True
-    return False
+            pass
+    return True
 
 
 # ======================================================================================

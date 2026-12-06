@@ -42,11 +42,11 @@ import errno
 import getpass
 import os
 import sys
-import tempfile
 from pathlib import Path
 
 from standkit.registry import Registry, default_registry_path
 from standkit.secrets import SecretError, get_secret
+from standkit.tempfiles import create_exclusive
 from standkit_agent.security import (
     Authenticator,
     InsecureBindError,
@@ -113,14 +113,24 @@ def _probe_writable(directory: Path) -> str | None:
     игнорирует ACL, а на сетевых/FUSE-ФС (NFS, SMB, overlay в контейнере)
     отвечает по битам режима, которые сервер может не соблюдать. Единственная
     честная проверка «смогу ли я сюда писать» — попробовать записать.
-    ``NamedTemporaryFile`` удаляет файл на ``close()`` (на Windows — через
-    O_TEMPORARY), поэтому после preflight мусора не остаётся.
+
+    НЕ через ``tempfile.NamedTemporaryFile(dir=…)``: на Windows он принимает
+    отказ в доступе за занятое имя и перебирает имена до ``os.TMP_MAX`` (2^31),
+    то есть в каталоге без права записи preflight не завершился бы. Файл пробы
+    создаётся ``standkit.tempfiles.create_exclusive`` (конечное число попыток)
+    и сразу удаляется.
     """
     try:
-        with tempfile.NamedTemporaryFile(dir=directory, prefix=".standkit-preflight-", suffix=".tmp"):
-            pass
+        fd, name = create_exclusive(directory, prefix=".standkit-preflight-", suffix=".tmp")
     except OSError as exc:
         return exc.strerror or str(exc)
+    try:
+        os.close(fd)
+    finally:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
     return None
 
 

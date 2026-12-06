@@ -783,19 +783,32 @@ def test_uncreatable_dir_message_names_parent_and_flag(tmp_path, deny_write):
 # Блоки 1-3 снимают права по-настоящему (chmod) и потому пропускаются на
 # Windows и под root — а CI обычно root. Чтобы негативная ветка самой пробы
 # («попытка создать файл упала») исполнялась ВСЕГДА, здесь падение подменяется
-# в единственном месте, где проба трогает ФС, — ``tempfile.NamedTemporaryFile``.
+# в единственном месте, где проба трогает ФС, — ``os.open`` / ``create_exclusive``.
 
 
 def test_probe_writable_returns_reason_when_write_fails(tmp_path, monkeypatch):
-    def _boom(*args, **kwargs):
+    """Отказ в доступе — причина с ОДНОЙ попытки, без ``tempfile``: на Windows
+    ``NamedTemporaryFile(dir=…)`` принимает его за занятое имя и перебирает до
+    ``os.TMP_MAX`` (2^31) — preflight в каталоге без права записи не завершался
+    (тот же класс, что проба каталога установки в канале обновлений)."""
+    calls = []
+
+    def _boom(path, flags, mode=0o777):
+        calls.append(path)
         raise PermissionError(13, "Permission denied")
 
-    monkeypatch.setattr(agent_main.tempfile, "NamedTemporaryFile", _boom)
+    def _no_tempfile(*args, **kwargs):
+        raise AssertionError("проба записи не должна звать tempfile")
+
+    monkeypatch.setattr(agent_main.os, "open", _boom)
+    monkeypatch.setattr("tempfile.NamedTemporaryFile", _no_tempfile)
+    monkeypatch.setattr("tempfile.mkstemp", _no_tempfile)
 
     reason = agent_main._probe_writable(tmp_path)
 
     assert reason is not None, "проба обязана вернуть текст причины, а не None"
     assert "Permission denied" in reason
+    assert len(calls) == 1
 
 
 def test_probe_writable_reason_falls_back_to_str_without_strerror(tmp_path, monkeypatch):
@@ -804,7 +817,7 @@ def test_probe_writable_reason_falls_back_to_str_without_strerror(tmp_path, monk
     def _boom(*args, **kwargs):
         raise OSError("файловая система только для чтения")
 
-    monkeypatch.setattr(agent_main.tempfile, "NamedTemporaryFile", _boom)
+    monkeypatch.setattr(agent_main, "create_exclusive", _boom)
 
     reason = agent_main._probe_writable(tmp_path)
 
@@ -821,14 +834,14 @@ def test_failed_write_probe_refuses_startup_on_any_platform(agent_env, tmp_path,
     log_dir = tmp_path / "logs"
     log_dir.mkdir()
 
-    real = agent_main.tempfile.NamedTemporaryFile
+    real = agent_main.create_exclusive
 
-    def _boom(*args, **kwargs):
-        if Path(kwargs.get("dir", "")) == log_dir:
+    def _boom(directory, *args, **kwargs):
+        if Path(directory) == log_dir:
             raise PermissionError(13, "Permission denied")
-        return real(*args, **kwargs)
+        return real(directory, *args, **kwargs)
 
-    monkeypatch.setattr(agent_main.tempfile, "NamedTemporaryFile", _boom)
+    monkeypatch.setattr(agent_main, "create_exclusive", _boom)
 
     rc = agent_main.main(
         _argv(agent_env, run_dir=tmp_path / "run", log_dir=log_dir, audit_log=tmp_path / "audit.log")
