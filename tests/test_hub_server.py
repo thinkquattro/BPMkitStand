@@ -1095,13 +1095,18 @@ def test_api_stands_logs_bpmkit_available_false_when_docs_folder_set_but_logs_su
 def test_api_stands_redis_number_falls_back_to_stand_config(tmp_path, monkeypatch):
     # Реестр не содержит redis_db — но _redis_connect_params (через
     # server_module.redis_min) резолвит db из конфига стенда.
-    base_url, token, config_path, registry_path, httpd = _start_hub(tmp_path)
-
+    #
+    # Подмена — ДО старта хаба: _start_hub поднимает фоновый поллер, и его
+    # первый снапшот (номер Redis считается при сборке) мог успеть собраться
+    # с настоящим резолвером — тогда /api/stands отдавал его с number=None
+    # (флейк в полном прогоне, зависел от тайминга потоков).
     monkeypatch.setattr(
         server_module.redis_min,
         "resolve_redis_from_stand_config",
         lambda stand_dir: {"host": "10.0.0.9", "port": 6400, "db": 11},
     )
+
+    base_url, token, config_path, registry_path, httpd = _start_hub(tmp_path)
 
     status, body, _ = _request(base_url, "/api/stands", token=token)
     assert status == 200

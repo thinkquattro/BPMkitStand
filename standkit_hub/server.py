@@ -78,6 +78,7 @@ from standkit.secrets import SecretError, delete_secret, has_secret, set_secret
 from standkit_hub import bpmkit_cookbook as _bpmkit_cookbook
 from standkit_hub import consent_api
 from standkit_hub import diag_api
+from standkit_hub import installed_exe as _installed_exe
 from standkit_hub import license_api
 from standkit_hub import logs_browser
 from standkit_hub import pick_dialog
@@ -2971,7 +2972,6 @@ def make_handler(
             # у карточки даёт HTTP 400 до первого скачивания плагина.
             candidates = [plugin_dir]
             try:
-                from standkit_hub import installed_exe as _installed_exe
                 for base in _installed_exe.install_dirs():
                     cand = Path(base) / _skills_channel.PLUGIN_DIRNAME
                     if cand not in candidates:

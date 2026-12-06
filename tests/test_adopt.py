@@ -330,11 +330,23 @@ def test_describe_process_windows_collects_image_path_and_cmdline(monkeypatch):
         raise AssertionError(f"неожиданная команда: {cmd}")
 
     monkeypatch.setattr(adopt, "_capture", _fake_capture)
+    # Рабочий каталог на Windows читается из PEB через ctypes.WinDLL — на
+    # POSIX его нет, а на Windows чужой pid 12345 мог бы оказаться живым.
+    # Подменяем пробу: предмет теста — сборка полей, а не чтение PEB (оно
+    # покрыто самопроверками ниже).
+    seen_cwd_pids = []
+
+    def _fake_cwd(pid):
+        seen_cwd_pids.append(pid)
+        return "D:\\stands\\sample"
+
+    monkeypatch.setattr(adopt, "_windows_process_cwd", _fake_cwd)
     candidate = adopt.describe_process(12345, 5030)
     assert candidate.image == "dotnet.exe"
     assert candidate.exe_path.endswith("dotnet.exe")
     assert "BPMSoft.WebHost.dll" in candidate.cmdline
-    assert candidate.cwd == ""  # рабочий каталог на Windows штатно не читается
+    assert seen_cwd_pids == [12345]
+    assert candidate.cwd == "D:\\stands\\sample"
 
 
 def test_describe_process_windows_falls_back_to_wmic(monkeypatch):
@@ -350,6 +362,8 @@ def test_describe_process_windows_falls_back_to_wmic(monkeypatch):
         return None
 
     monkeypatch.setattr(adopt, "_capture", _fake_capture)
+    # Чтение PEB (ctypes.WinDLL) — не предмет этого теста, см. соседний.
+    monkeypatch.setattr(adopt, "_windows_process_cwd", lambda pid: "")
     candidate = adopt.describe_process(12345, 5030)
     assert "wmic" in seen
     # Имя образа выведено из ExecutablePath, раз tasklist ничего не дал.

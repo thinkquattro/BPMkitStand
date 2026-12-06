@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+import time
+
 import pytest
 
 import standkit_companion.skills_channel as skills_channel_module
@@ -93,6 +95,12 @@ def test_apply_hub_success_triggers_self_shutdown(tmp_path, monkeypatch):
 
     assert status == 200, body
     assert body["result"]["launched"] is True
+    # Хаб шлёт ответ ДО вызова shutdown (иначе вкладка увидела бы обрыв), так что
+    # клиент может дочитать ответ раньше, чем поток обработчика дойдёт до вызова, —
+    # ждём факт вызова с потолком, а не проверяем его сразу (флейк под нагрузкой).
+    deadline = time.monotonic() + 5.0
+    while shutdown_calls["n"] == 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
     assert shutdown_calls["n"] == 1
 
 
