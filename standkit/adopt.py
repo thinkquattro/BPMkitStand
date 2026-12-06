@@ -41,7 +41,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Optional
 
 from standkit.models import Stand
@@ -522,8 +522,9 @@ def _windows_process_info(pid: int) -> dict:
 
     Сначала PowerShell + CIM (``wmic`` объявлен устаревшим и на свежих сборках
     Windows уже отсутствует), затем ``wmic`` как фолбэк для старых систем.
-    Рабочий каталог процесса штатными средствами Windows не читается — поле
-    ``cwd`` остаётся пустым, и совпадение ищется по пути/командной строке.
+    Рабочий каталог процесса штатными средствами Windows не читается — он
+    берётся из PEB (``_windows_process_cwd``); если и это не удалось, ``cwd``
+    пуст, и совпадение ищется по пути/командной строке.
     """
     info: dict = {}
     output = _capture(
@@ -559,7 +560,9 @@ def _windows_process_info(pid: int) -> dict:
 
     exe_path = info.get("ExecutablePath", "")
     if not image and exe_path:
-        image = Path(exe_path).name
+        # PureWindowsPath, а не Path: путь — виндовый всегда, и разбор не
+        # должен зависеть от ОС, на которой идёт код (тесты на POSIX).
+        image = PureWindowsPath(exe_path).name
     return {
         "image": image,
         "exe_path": exe_path,

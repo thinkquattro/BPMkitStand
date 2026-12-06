@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-GAP-1777: кнопка «Проверить обновления» у exe-диспетчера (frozen) с истёкшей/
+Кнопка «Проверить обновления» у exe-диспетчера (frozen) с истёкшей/
 отозванной лицензией уходила в PyPI-ветку (`runSelfVersionCheck`), хотя сервер
 для exe PyPI не спрашивает вовсе (self-version возвращает mode=frozen без сети) —
 человек жал «Проверить», а получал молчаливую пустую проверку. Исправление:
@@ -40,7 +40,7 @@ FROZEN_NO_LICENSE_MSG = (
 
 
 def test_frozen_no_license_check_button_does_not_go_pypi():
-    """GAP-1777: exe-диспетчер без действующей лицензии не должен падать в PyPI."""
+    """Exe-диспетчер без действующей лицензии не должен падать в PyPI."""
     body = _extract_function(_read_js(), "onUpdatesCheckClick")
     assert FROZEN_NO_LICENSE_MSG in body
     assert "updatesHubIsFrozen()" in body
@@ -114,7 +114,7 @@ def rendered(tmp_path_factory):
 
 
 def test_check_button_routes_by_edition_and_frozen(rendered):
-    """GAP-1777: маршрут кнопки по редакции + frozen, без fallback в PyPI для exe."""
+    """Маршрут кнопки по редакции + frozen, без fallback в PyPI для exe."""
     # платная редакция с действующей лицензией — канал издателя
     assert rendered["paid_ok"]["action"] == "check_update"
     assert rendered["paid_ok"]["self"] == 0

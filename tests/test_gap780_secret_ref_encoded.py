@@ -67,11 +67,26 @@ def test_delete_secret_with_encoded_colon_deletes_decoded_ref(tmp_path, monkeypa
     deleted = []
     monkeypatch.setattr(server_module, "delete_secret", lambda ref: deleted.append(ref))
     status, body, _ = _request(
-        base_url, f"/api/secret/{ENCODED}", token=token, method="DELETE", origin=base_url,
+        base_url, f"/api/secret/{PLAIN_ENCODED}", token=token, method="DELETE", origin=base_url,
     )
     assert status == 200, body
-    assert body == {"ok": True, "ref": REF}
-    assert deleted == [REF]
+    assert body == {"ok": True, "ref": PLAIN_REF}
+    assert deleted == [PLAIN_REF]
+
+
+def test_delete_encoded_remote_token_ref_is_refused_without_touching_store(tmp_path, monkeypatch):
+    """Ref токена удалённого режима, пришедший с ``%3A``, раскодируется и
+    узнаётся: диспетчер честно отказывает (токен хранит BPMkit), а хранилище
+    standkit не трогает — иначе ответ был бы ложным ``ok:true``."""
+    base_url, token, *_ = _start_hub(tmp_path)
+    deleted = []
+    monkeypatch.setattr(server_module, "delete_secret", lambda ref: deleted.append(ref))
+    status, body, _ = _request(
+        base_url, f"/api/secret/{ENCODED}", token=token, method="DELETE", origin=base_url,
+    )
+    assert status == 400, body
+    assert body == {"error": server_module.REMOTE_TOKEN_DELETE_REFUSAL}
+    assert deleted == []
 
 
 def test_lowercase_percent_encoding_is_accepted(tmp_path, monkeypatch):
