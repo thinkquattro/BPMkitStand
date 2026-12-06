@@ -56,6 +56,14 @@ fail-closed функциями, что и кнопка. В режиме `notify`
 докачивают индекс в `dev/patterns_index.server.json` (`patterns.reconcile_index`). Тик
 делает это в своём потоке, кнопка — в фоне (`patterns_stats(force=True)`), чтобы UI не ждал
 сеть. Статус сверки — `state.patterns["index_sync"]`; «актуален» только при совпадении.
+
+**9. Перезапуск хаба не повторяет недавние тики.** Сроки циклов живут в памяти, и раньше
+после каждого старта все циклы считались наступившими — то есть каждый старт хаба запускал
+холодный CLI BPMkit за лицензионным контекстом. Теперь исход планового тика (момент, статус,
+класс отказа, отпечаток окружения — без контекста и конверта) пишется в `companion-ticks.json`
+рядом с состоянием (`tick_memory`), и `start()` при том же окружении ставит первый срок
+цикла по прошлому тику. Смена CLI (новая версия BPMkit), версии диспетчера, настроек канала,
+отказ контекста или не-retriable отказ — тик сразу после старта, как раньше.
 """
 from __future__ import annotations
 
@@ -68,8 +76,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
+from standkit import __version__ as _hub_version
+
 from . import (__version__, autoupdate, candidates, context, cookbook, hub_channel,
-              patterns, releases, revocations, skills_channel)
+              patterns, releases, revocations, skills_channel, tick_memory)
 from .backend import BackendClient
 from .errors import ChannelError, CompanionError, ContextUnavailable, NotModified
 from .state import SHARED_KEYS, STATE_FILE_NAME, CompanionState, index_sync_summary
@@ -173,7 +183,8 @@ _KNOWN_STATUSES = frozenset({"ok", "skipped", "error"})
 # ======================================================================================
 @dataclass
 class _CycleRuntime:
-    """Память раннера об одном цикле. На диск не попадает НИЧЕГО из этого.
+    """Память раннера об одном цикле. На диск не попадает НИЧЕГО из этого (переживает
+    перезапуск только факт тика — `tick_memory`, см. п.9 модуля).
 
     `deadline` — момент следующего запуска по `monotonic`-часам (не по календарным:
     перевод часов и синхронизация времени не должны ни задерживать тик на часы, ни
@@ -375,7 +386,7 @@ class CompanionRunner:
 
     def __init__(self, config_path, *, state_path=None, settings_loader=None,
                  client_factory=None, context_resolver=None, monotonic=None,
-                 rng=None) -> None:
+                 rng=None, wallclock=None) -> None:
         self.config_path = Path(config_path)
         self.state_path = (Path(state_path) if state_path is not None
                            else self.config_path.parent / STATE_FILE_NAME)
@@ -383,6 +394,10 @@ class CompanionRunner:
         self._client_factory = client_factory or self._default_client
         self._context_resolver = context_resolver or context.resolve
         self._monotonic = monotonic or time.monotonic
+        # Календарные часы — ТОЛЬКО для памяти о тиках между запусками
+        # (`tick_memory`): монотонные часы перезапуск процесса не переживают.
+        self._wallclock = wallclock or time.time
+        self._ticks_path = self.state_path.with_name(tick_memory.FILE_NAME)
         self._rng = rng if rng is not None else random.Random(_stable_seed(self.config_path))
 
         self._state = CompanionState.load(self.state_path)
@@ -954,6 +969,29 @@ class CompanionRunner:
             self._schedule(cycle, settings, now)
             return self._run_one(cycle, settings, session=None, force=force)
 
+    def _tick_fingerprint(self, settings) -> str:
+        """Отпечаток окружения для `tick_memory`: CLI (путь, размер, mtime файла),
+        версии диспетчера и канала, настройки канала. Без запуска процессов."""
+        try:
+            cli = context.find_cli(settings) or []
+        except Exception:  # noqa: BLE001 - отпечаток не вправе ронять старт/тик
+            cli = []
+        return tick_memory.fingerprint(cli, self._settings_key,
+                                       versions=(_hub_version, __version__))
+
+    def _remember_ticks(self, settings, results: dict) -> None:
+        """Запомнить исходы плановых тиков (см. `tick_memory`). Best-effort."""
+        if not results:
+            return
+        try:
+            fingerprint = self._tick_fingerprint(settings)
+            at = self._wallclock()
+            for cycle, outcome in results.items():
+                tick_memory.record(self._ticks_path, cycle, at=at, outcome=outcome,
+                                   fingerprint_value=fingerprint)
+        except Exception as exc:  # noqa: BLE001 - память о тике не вправе ронять тик
+            self._last_error = f"память о тиках не сохранена: {type(exc).__name__}: {exc}"
+
     def run_due(self) -> dict:
         """Прогнать все циклы, у которых наступил срок, в порядке `RUN_ORDER`.
 
@@ -1001,6 +1039,7 @@ class CompanionRunner:
             for cycle in due:
                 results[cycle] = self._run_one(cycle, settings, session=session,
                                                session_error=session_error)
+            self._remember_ticks(settings, results)
             report = {
                 "order": list(due),
                 "results": results,
@@ -1440,15 +1479,23 @@ class CompanionRunner:
             pass
         settings = self.settings()
         now = self._monotonic()
+        # Память о тиках прошлых запусков (`tick_memory`): цикл, отработавший недавно
+        # при том же окружении, не повторяется сразу после старта — иначе каждый
+        # перезапуск хаба платил холодным запуском CLI BPMkit за лицензионный контекст.
+        memory = tick_memory.load(self._ticks_path)
+        fingerprint = self._tick_fingerprint(settings) if memory else ""
+        wall_now = self._wallclock()
         for cycle in CYCLES:
             runtime = self._runtime[cycle]
             interval = self._interval_of(settings, cycle)
             # Разброс ПЕРВОГО тика (см. `STARTUP_SPREAD_SEC`): парк, обновившийся разом,
             # стартует разом, и без этого пришёл бы к издателю одной секундой.
             spread = self._rng.uniform(0.0, min(interval, STARTUP_SPREAD_SEC))
+            left = (tick_memory.remaining(memory.get(cycle), fingerprint, interval, wall_now)
+                    if memory else None)
             runtime.interval = interval
-            runtime.delay = spread
-            runtime.deadline = now + spread
+            runtime.delay = spread + (left or 0.0)
+            runtime.deadline = now + runtime.delay
         with self._cond:
             self._stopping = False
             self._poked = False

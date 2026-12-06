@@ -64,7 +64,7 @@ from standkit.cli_resolve import (
     resolve_command_string,
     search_roots,
 )
-from standkit.platform import run_console
+from standkit.platform import run_console_tree
 
 __all__ = [
     "CACHE_TTL_SEC",
@@ -95,8 +95,10 @@ CONSENT_FLAGS: dict = {
 #: экран согласий опрашивается вместе с прочими вкладками настроек.
 CACHE_TTL_SEC = 60.0
 
-_CLI_TIMEOUT_S = 30.0
-_CLI_WRITE_TIMEOUT_S = 30.0
+#: Как у license_api.py: запас на холодный старт `BPMkit.exe` (onefile) под антивирусом --
+#: прежних 30 с на госте приёмки впритык (14–25 с без нагрузки).
+_CLI_TIMEOUT_S = 60.0
+_CLI_WRITE_TIMEOUT_S = 60.0
 
 _DETAIL_LIMIT = 300
 
@@ -168,10 +170,16 @@ def find_cli(settings, *, extra_roots: Optional[Sequence] = None) -> Optional[li
 # Запуск CLI
 # ------------------------------------------------------------------------------------
 def _default_run(argv: list, *, timeout: float = _CLI_TIMEOUT_S) -> tuple:
-    """Запуск через ЕДИНУЮ точку `standkit.platform.run_console`."""
+    """Запуск через `standkit.platform.run_console_tree` (без окна, stdin -- DEVNULL).
+
+    Не `run_console`: штатный `subprocess.run` с тайм-аутом убивает только загрузчик
+    onefile, а его ребёнок (python BPMkit) держит пайпы stdout/stderr -- на Windows
+    `subprocess.run` после `kill()` ждёт их без предела, поток хаба висит, а брошенный
+    процесс оставляет каталог `_MEI*`. `run_console_tree` убивает всё дерево.
+    """
     try:
-        proc = run_console(list(argv), capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=timeout)
+        proc = run_console_tree(list(argv), capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=timeout)
     except Exception as exc:  # noqa: BLE001 - см. license_api.py::_default_run
         return -1, "", str(exc)
     rc = proc.returncode if proc.returncode is not None else -1

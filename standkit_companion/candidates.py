@@ -59,7 +59,7 @@ from __future__ import annotations
 import json
 from typing import Callable, Optional
 
-from standkit.platform import run_console
+from standkit.platform import run_console_tree
 
 from .context import find_cli
 from .errors import ChannelError
@@ -106,8 +106,10 @@ def _clip(text: str, limit: int = _DETAIL_LIMIT) -> str:
 
 
 def _default_run(argv: list) -> tuple:
-    """Запуск поставки через ЕДИНУЮ точку `standkit.platform.run_console` —
-    той же формы, что `context._default_run`.
+    """Запуск поставки через `standkit.platform.run_console_tree` — той же
+    формы, что `context._default_run`: по тайм-ауту умирает ВСЁ дерево (у сборки
+    onefile работающий процесс — ребёнок загрузчика, и `subprocess.run` после
+    убийства одного загрузчика ждал его пайпы без предела).
 
     Прямой `subprocess.run` здесь ЗАПРЕЩЁН: канал тикает из процесса
     без своей консоли, и каждый тик мигал бы чёрным окном — ровно тот дефект,
@@ -117,9 +119,9 @@ def _default_run(argv: list) -> tuple:
     `subprocess`.
     """
     try:
-        proc = run_console(list(argv), capture_output=True, text=True,
-                           encoding="utf-8", errors="replace",
-                           timeout=FLUSH_TIMEOUT_S)
+        proc = run_console_tree(list(argv), capture_output=True, text=True,
+                                encoding="utf-8", errors="replace",
+                                timeout=FLUSH_TIMEOUT_S)
     except Exception as exc:  # noqa: BLE001 - см. докстринг: один вид отказа наружу
         return -1, "", str(exc)
     rc = proc.returncode if proc.returncode is not None else -1

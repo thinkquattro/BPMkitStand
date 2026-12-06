@@ -46,7 +46,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional
 
-from standkit.platform import run_console
+from standkit.platform import run_console_tree
 from standkit.registry import bpmkit_config_dir
 
 from . import context, fsutil, signature
@@ -521,10 +521,14 @@ def _extract_plugin(archive: Path, dist_root: Path) -> Path:
 def _run_cli_json(cli: list, args: list, *, timeout: float = _CLI_TIMEOUT_S) -> dict:
     """Один вызов CLI BPMkit → разобранный JSON stdout, best-effort устойчиво
     к постороннему выводу (см. `context._parse_stdout` — тот же приём:
-    вырезаем от первой `{` до последней `}`)."""
+    вырезаем от первой `{` до последней `}`).
+
+    Запуск -- `run_console_tree`, а не `run_console`: по тайм-ауту `subprocess.run` убивает
+    только загрузчик onefile, его ребёнок держит пайпы, и на Windows вызов висит без предела
+    (поток хаба занят, брошенный процесс оставляет `_MEI*`). Здесь умирает всё дерево."""
     try:
-        proc = run_console(list(cli) + list(args), capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", timeout=timeout)
+        proc = run_console_tree(list(cli) + list(args), capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
         raise ChannelError(
             f"CLI BPMkit ({' '.join(args)}) не ответил за {int(timeout)} с — повторите "

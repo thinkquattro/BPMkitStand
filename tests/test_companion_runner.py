@@ -173,7 +173,8 @@ def settings_all_on(**overrides) -> CompanionSettings:
 
 
 def make_runner(tmp_path: Path, settings, *, clock=None, rng=None,
-                context_resolver=None, client_factory=None) -> CompanionRunner:
+                context_resolver=None, client_factory=None,
+                wallclock=None) -> CompanionRunner:
     """Раннер на подставных соседях. Настройки читаются из ЯЧЕЙКИ (list), чтобы тест мог
     подменить их на лету — ровно так же, как это делает пользователь в UI."""
     cell = settings if isinstance(settings, list) else [settings]
@@ -185,6 +186,7 @@ def make_runner(tmp_path: Path, settings, *, clock=None, rng=None,
         client_factory=client_factory or (lambda ctx, s: FakeClient()),
         monotonic=clock or Clock(),
         rng=rng if rng is not None else ScriptedRandom([0.0]),
+        wallclock=wallclock,
     )
 
 
@@ -1371,3 +1373,130 @@ def test_cookbook_failure_does_not_break_the_carrying_operation(tmp_path, monkey
     assert stubs["cookbook_sync"].calls == 1
     assert result["cookbook"]["reason"] == "error"
     assert r._state.cookbook["last_status"] == "error"
+
+
+# --------------------------------------------------------------------------------------
+# Перезапуск хаба: память о прошлых тиках (tick_memory)
+# --------------------------------------------------------------------------------------
+WALL_T0 = 1_800_000_000.0
+
+
+def _restarted(tmp_path, settings, *, wall: float, resolver=None):
+    """Второй «запуск хаба» на тех же файлах: start() без фонового потока (сроки
+    проверяются как есть, а не после того, как поток их пересчитал)."""
+    calls: list = []
+
+    def counting(settings_arg):
+        calls.append(1)
+        return (resolver or (lambda s: FakeContext(tmp_path)))(settings_arg)
+
+    clock = Clock(5000.0)
+    second = make_runner(tmp_path, settings, clock=clock, context_resolver=counting,
+                         wallclock=lambda: wall)
+    second._loop = lambda: None
+    assert not runner.environment_disabled(), "start() выключен переменной -- тест невалиден"
+    second.start()
+    assert second._thread is not None, "start() не отработал -- сроки не проверены"
+    second.stop(timeout=1.0)
+    delays = {cycle: second._runtime[cycle].deadline - clock() for cycle in runner.CYCLES}
+    return delays, calls
+
+
+def test_restart_does_not_repeat_recent_ticks_without_launching_cli(tmp_path, monkeypatch):
+    """Перезапуск хаба вскоре после тика не повторяет тик и не спрашивает контекст.
+
+    Раньше сроки циклов жили только в памяти, и каждый старт хаба считал все циклы
+    наступившими — то есть запускал холодный CLI BPMkit за лицензионным контекстом
+    (`setup companion-context --json`, ~15 с на госте приёмки). Retriable-отказ бэкенда
+    (офлайн) откладывается так же, как успех: работающий хаб тоже ждёт полный интервал.
+    Лицензионного конверта в памяти о тиках нет.
+    """
+    log: list = []
+    patch_cycles(monkeypatch, log, releases_check=Recorder(
+        "releases", log, raises=[ChannelError("Бэкенд недоступен", kind="offline")]))
+    first = make_runner(tmp_path, settings_all_on(), wallclock=lambda: WALL_T0)
+    first.run_due()
+    memo = (tmp_path / "companion-ticks.json").read_text(encoding="utf-8")
+    assert ENVELOPE not in memo, "конверт лицензии не должен попадать на диск"
+
+    delays, calls = _restarted(tmp_path, settings_all_on(), wall=WALL_T0 + 600)
+
+    assert calls == [], "старт хаба после недавнего тика не должен запускать CLI за контекстом"
+    assert delays["patterns"] == pytest.approx(1800 - 600)
+    assert delays["revocations"] == pytest.approx(1800 - 600)
+    assert delays["releases"] == pytest.approx(86400 - 600), "офлайн-отказ — тот же срок"
+
+    # Срок прошёл — цикл тикает сразу после старта, как раньше.
+    late, _ = _restarted(tmp_path, settings_all_on(), wall=WALL_T0 + 1800 + 1)
+    assert late["patterns"] == pytest.approx(0.0)
+    assert late["releases"] == pytest.approx(86400 - 1801)
+
+
+@pytest.mark.parametrize("change", ["cli_file", "hub_version", "settings", "clock_back",
+                                    "nan_moment"])
+def test_restart_ticks_at_once_when_environment_changed_or_memory_untrusted(tmp_path,
+                                                                           monkeypatch, change):
+    """Смена окружения или недостоверная запись отменяют память о тиках: тик сразу.
+
+    Новая версия BPMkit (тот же путь, другой размер/mtime файла CLI), новая версия
+    диспетчера и правка настроек канала (адрес бэкенда) могут поменять лицензионную
+    картину и пути поставки -- откладывать тик по записи другого окружения нельзя. Запись
+    «из будущего» (часы перевели назад) и нечисловой момент (NaN в файле) -- не верим:
+    иначе цикл ждал бы часами или не наступил бы никогда.
+    """
+    log: list = []
+    patch_cycles(monkeypatch, log)
+    cli = tmp_path / "server" / "BPMkit.exe"
+    cli.parent.mkdir()
+    cli.write_bytes(b"MZ-1.5.110")
+    settings = settings_all_on(mcp_cli=str(cli))
+    make_runner(tmp_path, settings, wallclock=lambda: WALL_T0).run_due()
+
+    # Контроль: при том же окружении тик отложен -- иначе проверка ниже ничего не доказывает.
+    same, _ = _restarted(tmp_path, settings, wall=WALL_T0 + 60)
+    assert same["patterns"] == pytest.approx(1800 - 60)
+
+    wall = WALL_T0 + 60
+    if change == "cli_file":
+        cli.write_bytes(b"MZ-1.5.111 (new build)")
+    elif change == "hub_version":
+        monkeypatch.setattr(runner, "_hub_version", "99.0.0")
+    elif change == "settings":
+        settings = settings_all_on(mcp_cli=str(cli), backend_url="https://other.example")
+    elif change == "clock_back":
+        wall = WALL_T0 - 3600
+    else:
+        memo_path = tmp_path / "companion-ticks.json"
+        memo = json.loads(memo_path.read_text(encoding="utf-8"))
+        for entry in memo["cycles"].values():
+            entry["at"] = float("nan")
+        memo_path.write_text(json.dumps(memo), encoding="utf-8")
+
+    delays, calls = _restarted(tmp_path, settings, wall=wall)
+    assert all(delay == pytest.approx(0.0) for delay in delays.values()), (change, delays)
+    assert calls == [], "сам старт контекст не резолвит -- только первый тик"
+
+
+def test_restart_retries_at_once_after_context_or_non_retriable_failure(tmp_path,
+                                                                       monkeypatch):
+    """После отказа контекста (нет ключа, нет CLI) и не-retriable отказа старт тикает сразу.
+
+    Ключ или поставку могли установить вне диспетчера, а блокировка не-retriable отказа
+    по замыслу живёт только в памяти сессии — перезапуск остаётся штатной новой попыткой.
+    """
+    log: list = []
+    patch_cycles(monkeypatch, log, revocations_stub=Recorder(
+        "revocations", log, raises=[ChannelError("Отозвана", kind="revoked")]))
+
+    def no_license(_settings):
+        raise ChannelError("Ключа нет", kind="no_license")
+
+    make_runner(tmp_path, settings_all_on(), context_resolver=no_license,
+                wallclock=lambda: WALL_T0).run_due()
+    after_context, _ = _restarted(tmp_path, settings_all_on(), wall=WALL_T0 + 60)
+    assert all(delay == pytest.approx(0.0) for delay in after_context.values()), after_context
+
+    make_runner(tmp_path, settings_all_on(), wallclock=lambda: WALL_T0).run_due()
+    after_revoked, _ = _restarted(tmp_path, settings_all_on(), wall=WALL_T0 + 60)
+    assert after_revoked["revocations"] == pytest.approx(0.0)
+    assert after_revoked["patterns"] == pytest.approx(1800 - 60)
