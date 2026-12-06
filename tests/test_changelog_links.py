@@ -9,6 +9,13 @@
 Граница `FIRST_COVERED`: разделы 0.12.0..0.12.9 ссылок никогда не имели (их ввели с 0.12.10).
 Задним числом их не проставляем -- часть тех версий могла не выходить на PyPI, а ссылка на
 несуществующую страницу хуже отсутствия. Правило действует для версий >= FIRST_COVERED.
+
+Самый новый раздел (верхний `## [X.Y.Z]`) от правила освобождён: релизная ветка и main
+после её мержа несут раздел ДО выкладки на PyPI, а ссылку docs-sync добавляет только
+после выкладки (по той же причине -- не ссылаться на несуществующую страницу). Без
+исключения гейт был красным в каждом окне «раздел смержен, пакет ещё не выложен» --
+на релизной ветке всегда, на main до PR со ссылками. Пропуск ссылки у выложенной
+версии гейт ловит, как только над ней появляется следующий раздел.
 """
 import os
 import re
@@ -30,11 +37,21 @@ def _text():
         return fh.read()
 
 
+def _releases_requiring_link(headers):
+    """Версии, которым ссылка обязана быть: все >= FIRST_COVERED, кроме самой новой
+    (её раздел живёт до выкладки на PyPI -- см. докстринг модуля)."""
+    covered = [v for v in headers if _vt(v) >= FIRST_COVERED]
+    if not covered:
+        return []
+    newest = max(covered, key=_vt)
+    return [v for v in covered if v != newest]
+
+
 def test_every_release_since_first_covered_has_pypi_link():
     text = _text()
     links = dict(_LINK.findall(text))
-    missing = [v for v in _HEADER.findall(text)
-               if _vt(v) >= FIRST_COVERED and v not in links]
+    missing = [v for v in _releases_requiring_link(_HEADER.findall(text))
+               if v not in links]
     assert not missing, (
         "в docs/CHANGELOG.md нет строк-ссылок для: {}. Добавьте внизу файла "
         "`[X.Y.Z]: https://pypi.org/project/standkit/X.Y.Z/` (их готовит docs-sync "
@@ -53,3 +70,9 @@ def test_no_link_without_release_section():
     orphans = [v for v, _u in _LINK.findall(text) if v not in headers]
     assert not orphans, "ссылки без раздела `## [X.Y.Z]`: {}".format(orphans)
 
+
+def test_only_newest_unpublished_section_is_exempt():
+    """Исключение -- ровно один, самый новый раздел; старше него ссылка обязательна."""
+    headers = ["0.12.36", "0.12.35", "0.12.9"]
+    assert _releases_requiring_link(headers) == ["0.12.35"]
+    assert _releases_requiring_link(["0.12.9"]) == []
