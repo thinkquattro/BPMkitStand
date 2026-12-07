@@ -600,7 +600,7 @@ INSTALLER_LOG_PARTIAL = "BPMKIT_PARTIAL:"
 #: администратора — ставить поверх нельзя, установщик ничего не тронул и вышел с кодом 1.
 #: Это не неудача версии и не «подождём»: канал сам такую установку не обновит, нужен человек
 #: с правами администратора.
-INSTALLER_LOG_NEEDS_ADMIN = "BPMKIT_NEEDS_ADMIN:"
+INSTALLER_LOG_NEEDS_ADMIN = "BPMKIT_NEEDS_ADMIN: machine_install"
 
 #: Сколько последних байт журнала установщика читать (причина отказа — в конце).
 _INSTALLER_LOG_TAIL = 256 * 1024
@@ -637,8 +637,13 @@ def _installer_refused_by_server(log_path) -> bool:
 
 
 def _installer_needs_admin(log_path) -> bool:
-    """Установщик отказал: установка «для всех», а прав администратора нет."""
-    return any(INSTALLER_LOG_NEEDS_ADMIN in content for content in _installer_log_tail(log_path))
+    """Установщик отказал: установка «для всех», а прав администратора нет. Метка -- строгим
+    совпадением КОНЦА строки журнала (Inno ставит перед ней только время), не подстрокой."""
+    for content in _installer_log_tail(log_path):
+        for line in content.splitlines():
+            if line.rstrip().endswith(INSTALLER_LOG_NEEDS_ADMIN):
+                return True
+    return False
 
 
 def _installer_reported_partial(log_path) -> bool:
@@ -861,6 +866,9 @@ def reconcile_pending(state, *, now=None) -> Optional[dict]:
         return _install_partial(state, record, applied, at, check, log=launched.get("log"))
     if _installer_needs_admin(launched.get("log")):
         rel["auto"] = None
+        # Запомнить по версии: каталог установки бывает доступен на запись (C:\BPMkit), и без
+        # этого следующий проход снова решил бы «ставить» и запускал установщик каждый цикл.
+        rel["elevation_required_version"] = applied
         _event(rel, "elevation_required", src=record.get("previous_version"), dst=applied,
                at=at, log=launched.get("log"))
         state.mark("releases", "skipped",
@@ -1162,6 +1170,9 @@ def _clear_bad_versions(state, *, version: Optional[str]) -> dict:
                      key=releases.parse_version)
     rel["bad_versions"] = [item for item in bad if not _hit(item)]
     rel["auto_failures"] = {key: value for key, value in failures.items() if not _hit(key)}
+    # явное действие пользователя снимает и запрет «нужны права администратора»
+    if rel.get("elevation_required_version") and _hit(rel["elevation_required_version"]):
+        rel["elevation_required_version"] = None
     state.save()
     return {"cleared": cleared, "bad_versions": list(rel["bad_versions"]),
             "reason": "bad_versions_cleared" if cleared else "nothing_to_clear"}
@@ -1426,6 +1437,9 @@ def _evaluate(state, ctx, settings, check: dict, binary: Path, moment) -> tuple:
         # Ставим ту же версию заново (ремонт повтором установщика).
         available = True
     failures = rel.get("auto_failures") or {}
+    # Эта версия уже упёрлась в «нужны права администратора» -- до смены версии (или явной
+    # очистки) не ставим: исход skipped / machine_scope, как у установки «для всех».
+    needs_admin = bool(version) and _same_version(rel.get("elevation_required_version"), version)
     server_running = mcp_mutex.server_mutex_exists(strict=True)
     relocated = server_running and self_relocate_active(binary)
     # Пробу записи в каталог установки — только в режиме auto: в notify/off `decide` до
@@ -1439,7 +1453,7 @@ def _evaluate(state, ctx, settings, check: dict, binary: Path, moment) -> tuple:
         rollout=rollout_for(rel, version),
         ring=str(getattr(settings, "update_ring", "") or "stable"),
         now=moment,
-        install_writable=(install_dir_writable(binary)
+        install_writable=(False if needs_admin else install_dir_writable(binary)
                           if str(mode or "").strip().lower() == "auto" else True),
         pending_restart=pending_record(state) is not None,
         channel_enabled=bool(getattr(settings, "enabled", True)),
