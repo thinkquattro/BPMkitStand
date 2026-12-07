@@ -5660,7 +5660,7 @@
 
     const job = snap.activation_job || null;
     if (job && job.state === "running" && snap.activation_state !== "active") {
-      return { key: "Активация", text: "ключ сохранён, проверяется сервером активации…", cls: "lic-warn" };
+      return { key: "Активация", text: "проверяется сервером активации…", cls: "lic-warn" };
     }
     switch (snap.activation_state) {
       case "active":
@@ -5958,25 +5958,54 @@
     await copyText(text);
   }
 
-  /** «Повторить активацию»: немедленная попытка мимо часового интервала MCP. */
+  /** «Повторить активацию»: фоновая попытка мимо часового интервала MCP. Кнопка не
+   *  держит человека, пока MCP ждёт сервер (повторы на сетевом отказе — до ~1,5 мин):
+   *  ответ хаба сразу, строка «Активация» — «проверяется сервером активации…», статус
+   *  опрашивается тем же механизмом, что после записи ключа, итог — тостом. Повторное
+   *  нажатие, пока попытка идёт, новую не запускает. */
+  let licenseRetryPending = false;
+
   async function retryActivation(btn) {
-    if (btn) setButtonBusy(btn, "Активируем…");
+    const running = lastLicense && lastLicense.activation_job &&
+      lastLicense.activation_job.state === "running";
+    if (licenseRetryPending || running) {
+      toast("Активация уже проверяется — дождитесь результата.");
+      return;
+    }
+    licenseRetryPending = true;
+    if (btn) setButtonBusy(btn, "Запускаем…");
     let data = null;
     try {
-      data = await apiSend("POST", "/api/license/refresh");
+      data = await apiSend("POST", "/api/license/refresh", { background: true });
     } catch (e) {
+      licenseRetryPending = false;
       toast(`Повторить активацию не удалось: ${licenseErrorText(e)}`);
       return;
     } finally {
       if (btn) clearButtonBusy(btn);
     }
+    licenseRetryNotify = true;
+    licenseRetryPending = false;
     applyLicenseMutation(data);
-    if (data && (data.activation_state === "active" || (data.activated && !data.activation_state))) {
+    if (!(data && data.activation_job && data.activation_job.state === "running")) {
+      finishLicenseRetry(data);
+    }
+  }
+
+  // Итог фоновой попытки «Повторить активацию» — тостом, один раз.
+  let licenseRetryNotify = false;
+
+  function finishLicenseRetry(fresh) {
+    if (!licenseRetryNotify) return;
+    licenseRetryNotify = false;
+    if (fresh && (fresh.activation_state === "active" ||
+        (fresh.activated && !fresh.activation_state))) {
       toast("Активация подтверждена сервером.");
       return;
     }
-    const why = String((data && data.activation_last_error_message_ru) || "").trim();
-    toast(why ? `Активация не прошла: ${why}` : "Активация пока не подтверждена сервером.");
+    const job = (fresh && fresh.activation_job) || {};
+    const why = String((fresh && fresh.activation_last_error_message_ru) || job.error || "").trim();
+    toast(why ? `Активация не подтверждена: ${why}` : "Активация пока не подтверждена сервером.");
     // после неудачной активации — проба, её класс уйдёт в баннер.
     runNetProbe(null, { quiet: true });
   }
@@ -6268,7 +6297,11 @@
           pollLicenseActivation(fresh);
         } else {
           licenseActPollStarted = 0;
-          if (fresh && fresh.activation_state === "active") toast("Активация подтверждена сервером");
+          if (licenseRetryNotify) {
+            finishLicenseRetry(fresh);
+          } else if (fresh && fresh.activation_state === "active") {
+            toast("Активация подтверждена сервером");
+          }
         }
       } catch (e) {
         pollLicenseActivation(data);

@@ -3395,7 +3395,25 @@ def make_handler(
         def _api_license_refresh(self) -> None:
             """``POST /api/license/refresh`` — «Повторить активацию»:
             немедленная онлайн-сверка мимо часового интервала MCP. Ответ — свежий
-            снимок той же формы, что ``GET /api/license``."""
+            снимок той же формы, что ``GET /api/license``.
+
+            Тело ``{"background": true}`` (экран лицензии) — попытка идёт ФОНОМ
+            (``license_api.start_background_activation``, как после записи ключа):
+            ответ сразу, со снимком и ``activation_job``; если попытка уже идёт —
+            новая не запускается (``started: false``). MCP повторяет validate на
+            сетевом отказе, и синхронный ответ занимал бы до ~1,5 мин."""
+            body = self._read_json_body(max_bytes=max_body_bytes)
+            if body is None:
+                return
+            if body.get("background") is True:
+                try:
+                    license_api._cli_or_raise(self._license_settings())
+                except license_api.LicenseCliError as exc:
+                    self._send_license_error(exc)
+                    return
+                started = license_api.start_background_activation(self._license_settings())
+                self._send_license_ok(extra={"started": bool(started)})
+                return
             try:
                 license_api.license_refresh(self._license_settings())
             except license_api.LicenseCliError as exc:
