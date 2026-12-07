@@ -843,6 +843,8 @@ def test_store_saves_without_network_and_activates_in_background(cli_path, tmp_p
     job = _wait_activation_job()
     assert job["state"] == "done" and job["ok"] is True, job
     assert runs.calls[1][-3:] == ["license-info", "--json", "--refresh"]
+    # повторная активация MCP с повторами на сетевом отказе дольше записи ключа
+    assert license_api._CLI_REFRESH_TIMEOUT_S >= 150 > license_api._CLI_WRITE_TIMEOUT_S
     # свежая сводка -- из кэша, без нового запуска CLI
     snapshot = license_api.license_info(_settings(cli_path), run=runs)
     assert snapshot["activation_state"] == "active"

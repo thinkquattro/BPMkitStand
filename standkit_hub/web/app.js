@@ -6245,7 +6245,7 @@
   // Активация после записи ключа идёт фоном на хабе: опрашиваем сводку, пока
   // ``activation_job.state === "running"`` (не дольше LICENSE_ACT_POLL_MAX_MS).
   const LICENSE_ACT_POLL_MS = 4000;
-  const LICENSE_ACT_POLL_MAX_MS = 180000;
+  const LICENSE_ACT_POLL_MAX_MS = 200000;
   let licenseActPollTimer = null;
   let licenseActPollStarted = 0;
 

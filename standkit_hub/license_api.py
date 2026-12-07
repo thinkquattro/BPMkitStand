@@ -128,8 +128,13 @@ STATUS_FILE_SCHEMA = 1
 #: (best-effort активация).
 _CLI_TIMEOUT_S = 60.0
 _CLI_WRITE_TIMEOUT_S = 60.0
-#: Проба сети: до пяти этапов по 8 с у самого CLI плюс холодный старт `.exe`.
-_CLI_PROBE_TIMEOUT_S = 90.0
+#: Проба сети: этапы по таймауту онлайн-активации MCP (15 с по умолчанию) плюс холодный
+#: старт `.exe`.
+_CLI_PROBE_TIMEOUT_S = 120.0
+#: «Повторить активацию» / фоновая активация (`license-info --refresh`): сверка отзыва и
+#: validate с повторами на сетевом отказе (MCP: таймаут операции 15 с, до 3 попыток с
+#: паузами 2 и 5 с) плюс холодный старт `.exe` — до ~2,5 мин в худшем случае.
+_CLI_REFRESH_TIMEOUT_S = 180.0
 
 _DETAIL_LIMIT = 300
 #: Сырая ошибка пробы показывается под «Подробности» — ей можно быть длиннее.
@@ -543,7 +548,7 @@ def license_refresh(settings, *, run: Optional[Callable] = None,
         _cli_or_raise(settings)  # бросает 503 с подсказкой, где задать путь
     try:
         payload = _run_json(settings, LICENSE_REFRESH_TAIL, run=run,
-                            timeout=_CLI_WRITE_TIMEOUT_S,
+                            timeout=_CLI_REFRESH_TIMEOUT_S,
                             failure="CLI BPMkit не выполнил повторную активацию")
     except LicenseCliError as exc:
         if any(m in (exc.detail or "").lower() for m in _ARGPARSE_UNKNOWN_MARKERS):
