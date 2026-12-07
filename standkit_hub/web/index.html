@@ -916,6 +916,9 @@
                 <button type="button" id="lic-delete-btn" class="danger tip"
                         data-tip="Снять активацию с этого компьютера и удалить ключ. Ключ можно будет использовать на другой машине."
                         title="Снять активацию с этого компьютера и удалить ключ. Ключ можно будет использовать на другой машине.">Удалить лицензию</button>
+                <button type="button" id="lic-replace-btn" class="secondary tip"
+                        data-tip="Вставить новый ключ поверх действующего: продление той же лицензии сохраняет активацию."
+                        title="Вставить новый ключ поверх действующего: продление той же лицензии сохраняет активацию.">Заменить или продлить…</button>
                 <span id="license-status" class="status-text"></span>
               </div>
             </div>
@@ -930,20 +933,27 @@
                   <li>генерацию документов и платные инструменты кастомизации.</li>
                 </ul>
               </div>
-              <h3>Добавить лицензию</h3>
-              <p class="pane-lead">Вставьте ключ или укажите файл <code>.lic</code> — диспетчер проверит и активирует его сам.</p>
-              <!-- Ключ уезжает на хаб в теле PUT (а не аргументом процесса) —
-                   см. standkit_hub/license_api.py. Файл, выбранный кнопкой
-                   «выбрать файл…», через страницу не едет вовсе: хаб получает
-                   один путь и читает файл сам. -->
-              <textarea id="license-token" rows="3" spellcheck="false" placeholder="BPMKIT-LIC…"></textarea>
-              <div id="license-drop" class="license-drop">Перетащите файл лицензии сюда &nbsp;·&nbsp;
-                <button type="button" id="license-pick-btn" class="linklike">выбрать файл…</button>
-              </div>
-              <div class="panel-toolbar pane-actions">
-                <button type="button" id="license-activate-btn">Активировать</button>
-                <span id="license-free-status" class="status-text"></span>
-              </div>
+            </div>
+
+            <!-- форма ключа: «Добавить» без лицензии и «Заменить или продлить» поверх
+                 действующей — удалять прежнюю лицензию для этого не нужно: новый ключ
+                 проверяется ДО записи, невалидный прежний не трогает. -->
+            <div id="license-form" hidden>
+                <h3 id="license-form-title">Добавить лицензию</h3>
+                <p class="pane-lead" id="license-form-lead">Вставьте ключ или укажите файл <code>.lic</code> — диспетчер проверит и активирует его сам.</p>
+                <!-- Ключ уезжает на хаб в теле PUT (а не аргументом процесса) —
+                     см. standkit_hub/license_api.py. Файл, выбранный кнопкой
+                     «выбрать файл…», через страницу не едет вовсе: хаб получает
+                     один путь и читает файл сам. -->
+                <textarea id="license-token" rows="3" spellcheck="false" placeholder="BPMKIT-LIC…"></textarea>
+                <div id="license-drop" class="license-drop">Перетащите файл лицензии сюда &nbsp;·&nbsp;
+                  <button type="button" id="license-pick-btn" class="linklike">выбрать файл…</button>
+                </div>
+                <div class="panel-toolbar pane-actions">
+                  <button type="button" id="license-activate-btn">Активировать</button>
+                  <button type="button" id="license-form-cancel-btn" class="secondary" hidden>Отмена</button>
+                  <span id="license-free-status" class="status-text"></span>
+                </div>
             </div>
 
             <!-- связь с сервером активации. Проба идёт тем же

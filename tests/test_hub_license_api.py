@@ -71,8 +71,10 @@ INFO_OK = {
 def _clean_cache():
     """Кэш модульный — соседние тесты не имеют права видеть чужую сводку."""
     license_api.invalidate_cache()
+    license_api._activation_job.clear()
     yield
     license_api.invalidate_cache()
+    license_api._activation_job.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -633,7 +635,9 @@ def test_license_pane_markup_exists():
     for node in ("license-active", "license-free", "lic-licensee", "lic-tier",
                  "lic-state", "lic-until", "lic-activated", "lic-source",
                  "lic-delete-btn", "license-token", "license-drop",
-                 "license-pick-btn", "license-activate-btn"):
+                 "license-pick-btn", "license-activate-btn",
+                 # замена/продление поверх действующей лицензии без удаления
+                 "license-form", "lic-replace-btn", "license-form-cancel-btn"):
         assert f'id="{node}"' in html, f"узел экрана лицензии потерян: {node}"
 
 
@@ -646,6 +650,14 @@ def test_license_ui_talks_to_license_routes():
     assert 'apiSend("DELETE", "/api/license")' in js
     # Ключ уезжает телом PUT (не query-параметром — он попал бы в лог доступа).
     assert 'apiSend("PUT", "/api/license", { token })' in js
+    # Отказ записи ключа с неясным исходом (таймаут CLI) — экран перечитывает фактическую
+    # сводку; обычный отказ проверки ключа — без приписки.
+    assert "refreshLicenseAfterStoreError(e)" in js
+    unclear = js.split("async function refreshLicenseAfterStoreError(e)", 1)[1][:400]
+    assert "transient" in unclear and "if (!unclear) return;" in unclear
+    # Форма нового ключа открыта для ВСЕХ «ключ есть, но не действует».
+    for status in ("expired", "revoked", "invalid", "not_yet_valid", "device_mismatch"):
+        assert f'"{status}"' in js.split("LICENSE_NEEDS_KEY_STATUSES = [", 1)[1].split("]", 1)[0]
 
 
 def test_license_banners_and_statusline_exist():
@@ -798,3 +810,98 @@ def test_invalidate_cache_removes_status_file(cli_path):
     assert not license_api.status_file_path().exists()
     license_api.invalidate_cache()  # повтор без файла не падает
 
+
+
+# ------------------------------------------------------------------------------------
+# Запись ключа без ожидания сети, активация фоном
+# ------------------------------------------------------------------------------------
+def _wait_activation_job(timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        job = license_api.activation_job()
+        if job and job.get("state") != "running":
+            return job
+        time.sleep(0.02)
+    return license_api.activation_job()
+
+
+def test_store_saves_without_network_and_activates_in_background(cli_path, tmp_path,
+                                                                 monkeypatch):
+    """Ключ пишется `license-store … --no-activate --json` (CLI не ждёт сервер
+    активации), сводка из ответа сразу в кэше -- второго запуска CLI ради показа нет,
+    а активация идёт фоном (`license-info --json --refresh`) и отражается в activation_job."""
+    monkeypatch.setattr(license_api, "bpmkit_config_dir", lambda: tmp_path / "cfg")
+    pending = dict(INFO_OK, activated=False, activation_state="pending")
+    active = dict(INFO_OK, activation_state="active")
+    store_reply = {"ok": True, "online_activation": {"ok": None, "skipped": True},
+                   "replaced": {"kind": "other"}, "summary": pending}
+    runs = _Runs((0, json.dumps(store_reply), ""), (0, json.dumps(active), ""))
+
+    result = license_api.license_store_token(_settings(cli_path), FAKE_KEY, run=runs)
+
+    assert result["replaced"] == {"kind": "other"}
+    store_argv = runs.calls[0]
+    assert store_argv[2] == "license-store" and "--no-activate" in store_argv
+    assert store_argv[-1] == "--json"
+    job = _wait_activation_job()
+    assert job["state"] == "done" and job["ok"] is True, job
+    assert runs.calls[1][-3:] == ["license-info", "--json", "--refresh"]
+    # повторная активация MCP с повторами на сетевом отказе дольше записи ключа
+    assert license_api._CLI_REFRESH_TIMEOUT_S >= 150 > license_api._CLI_WRITE_TIMEOUT_S
+    # свежая сводка -- из кэша, без нового запуска CLI
+    snapshot = license_api.license_info(_settings(cli_path), run=runs)
+    assert snapshot["activation_state"] == "active"
+    assert len(runs.calls) == 2
+
+    # Гонка: ключ записан, пока идёт «Повторить активацию» по прежнему ключу -- после
+    # текущей попытки запускается ещё одна (для нового ключа), а не теряется.
+    gate = threading.Event()
+    refreshes = []
+
+    def _run(argv):
+        if "--refresh" in argv:
+            refreshes.append(1)
+            if len(refreshes) == 1:
+                gate.wait(5)
+            return 0, json.dumps(active), ""
+        return 0, json.dumps(store_reply), ""
+
+    license_api._activation_job.clear()
+    assert license_api.start_background_activation(_settings(cli_path), run=_run) is True
+    time.sleep(0.1)
+    license_api.license_store_token(_settings(cli_path), FAKE_KEY, run=_run)
+    # повторное «Повторить активацию», пока идёт, повтор НЕ заказывает
+    assert license_api.start_background_activation(_settings(cli_path), run=_run) is False
+    gate.set()
+    job = _wait_activation_job()
+    assert job["state"] == "done", job
+    assert len(refreshes) == 2, "после записи ключа во время попытки нужна ещё одна"
+
+
+def test_store_falls_back_for_mcp_without_no_activate(cli_path, tmp_path, monkeypatch):
+    """MCP старше флага отвечает отказом argparse -- один повтор прежним вызовом
+    (активация синхронно, как раньше); фоновая активация не запускается."""
+    monkeypatch.setattr(license_api, "bpmkit_config_dir", lambda: tmp_path / "cfg")
+    started = []
+    monkeypatch.setattr(license_api, "start_background_activation",
+                        lambda *a, **k: started.append(1))
+    runs = _Runs((2, "", "main.py: error: unrecognized arguments: --no-activate"),
+                 (0, json.dumps({"ok": True, "online_activation": {"ok": True}}), ""))
+
+    result = license_api.license_store_token(_settings(cli_path), FAKE_KEY, run=runs)
+
+    assert result["ok"] is True
+    assert "--no-activate" in runs.calls[0]
+    assert "--no-activate" not in runs.calls[1]
+    assert started == []
+
+    # Таймаут записи: ключ мог успеть сохраниться — сводка прежнего ключа из кэша не
+    # отдаётся, следующее чтение спрашивает CLI заново.
+    info = _Runs((0, json.dumps(INFO_OK), ""))
+    license_api.license_info(_settings(cli_path), run=info)
+    timeout = _Runs((-1, "", "CLI не ответил за 60 с"))
+    with pytest.raises(license_api.LicenseCliError) as err:
+        license_api.license_store_token(_settings(cli_path), FAKE_KEY, run=timeout)
+    assert err.value.to_dict().get("transient") is True  # UI перечитает фактическое состояние
+    license_api.license_info(_settings(cli_path), run=info)
+    assert len(info.calls) == 2, "после отказа записи сводка взята из кэша прежнего ключа"

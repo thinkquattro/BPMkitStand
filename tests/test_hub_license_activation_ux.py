@@ -283,6 +283,24 @@ def test_route_refresh_returns_fresh_snapshot(hub, monkeypatch):
     assert body["ok"] is True
     assert body["activation_state"] == "active"
 
+    # «Повторить активацию» с экрана: {"background": true} -- ответ сразу, попытка идёт
+    # фоном (start_background_activation), повторный запуск, пока идёт, не начинается.
+    started = []
+    monkeypatch.setattr(license_api, "_cli_or_raise", lambda settings: ["bpmkit.exe"])
+    monkeypatch.setattr(license_api, "start_background_activation",
+                        lambda settings, **kw: started.append(1) or len(started) == 1)
+    for expected in (True, False):
+        status, body, _ = _request(base_url, "/api/license/refresh", token=token,
+                                   method="POST", origin=base_url,
+                                   body={"background": True})
+        assert status == 200
+        assert body["started"] is expected
+    assert calls == [1], "фоновый запрос не должен ждать синхронную сверку"
+    assert len(started) == 2
+    js = _read_js()
+    retry = _extract_function(js, "retryActivation")
+    assert "licenseRetryPending" in retry and "background: true" in retry
+
 
 def test_route_diag_bundle_and_open_folder(hub, monkeypatch):
     base_url, token = hub
@@ -357,7 +375,7 @@ def test_markup_has_probe_retry_and_diag_nodes():
 def test_app_js_talks_to_new_routes():
     js = _read_js()
     for call in ('apiSend("POST", "/api/license/net-probe")',
-                 'apiSend("POST", "/api/license/refresh")',
+                 'apiSend("POST", "/api/license/refresh", { background: true })',
                  'apiSend("POST", "/api/diag/bundle")',
                  'apiSend("POST", "/api/diag/open-folder")'):
         assert call in js, call
