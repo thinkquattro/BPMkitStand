@@ -3305,7 +3305,21 @@ def make_handler(
             if probe is not None and snapshot.get("edition") == license_api.EDITION_COMPANION:
                 snapshot = dict(snapshot)
                 snapshot["net_probe_last"] = probe
+            # фоновая активация после записи ключа: UI показывает «проверяется
+            # сервером…» и опрашивает сводку, пока она идёт.
+            job = license_api.activation_job()
+            if job is not None and snapshot.get("edition") == license_api.EDITION_COMPANION:
+                snapshot = dict(snapshot)
+                snapshot["activation_job"] = job
             return snapshot
+
+        @staticmethod
+        def _license_store_extra(payload) -> dict:
+            """Поля исхода записи ключа для UI (ключа в них нет): замена/продление,
+            судьба активации, убранные копии прежнего ключа."""
+            payload = payload if isinstance(payload, dict) else {}
+            return {k: payload[k] for k in ("replaced", "online_activation", "shadow")
+                    if k in payload}
 
         def _send_license_error(self, exc: "license_api.LicenseCliError") -> None:
             self._send_json(exc.status, exc.to_dict())
@@ -3329,11 +3343,11 @@ def make_handler(
                                       "detail": ""})
                 return
             try:
-                license_api.license_store_token(self._license_settings(), token)
+                stored = license_api.license_store_token(self._license_settings(), token)
             except license_api.LicenseCliError as exc:
                 self._send_license_error(exc)
                 return
-            self._send_license_ok()
+            self._send_license_ok(extra=self._license_store_extra(stored))
 
         def _api_license_file(self) -> None:
             """Ключ из файла, выбранного нативным диалогом: через браузер он не едет."""
@@ -3347,11 +3361,11 @@ def make_handler(
                                       "detail": ""})
                 return
             try:
-                license_api.license_store_file(self._license_settings(), path_value)
+                stored = license_api.license_store_file(self._license_settings(), path_value)
             except license_api.LicenseCliError as exc:
                 self._send_license_error(exc)
                 return
-            self._send_license_ok()
+            self._send_license_ok(extra=self._license_store_extra(stored))
 
         def _api_license_delete(self) -> None:
             """Снятие активации у издателя + локальное удаление ключа.
@@ -3381,7 +3395,25 @@ def make_handler(
         def _api_license_refresh(self) -> None:
             """``POST /api/license/refresh`` — «Повторить активацию»:
             немедленная онлайн-сверка мимо часового интервала MCP. Ответ — свежий
-            снимок той же формы, что ``GET /api/license``."""
+            снимок той же формы, что ``GET /api/license``.
+
+            Тело ``{"background": true}`` (экран лицензии) — попытка идёт ФОНОМ
+            (``license_api.start_background_activation``, как после записи ключа):
+            ответ сразу, со снимком и ``activation_job``; если попытка уже идёт —
+            новая не запускается (``started: false``). MCP повторяет validate на
+            сетевом отказе, и синхронный ответ занимал бы до ~1,5 мин."""
+            body = self._read_json_body(max_bytes=max_body_bytes)
+            if body is None:
+                return
+            if body.get("background") is True:
+                try:
+                    license_api._cli_or_raise(self._license_settings())
+                except license_api.LicenseCliError as exc:
+                    self._send_license_error(exc)
+                    return
+                started = license_api.start_background_activation(self._license_settings())
+                self._send_license_ok(extra={"started": bool(started)})
+                return
             try:
                 license_api.license_refresh(self._license_settings())
             except license_api.LicenseCliError as exc:

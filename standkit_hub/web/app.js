@@ -5659,6 +5659,10 @@
       snap.activated_at ? formatDate(snap.activated_at) : "",
     ].filter(Boolean).join(" · ");
 
+    const job = snap.activation_job || null;
+    if (job && job.state === "running" && snap.activation_state !== "active") {
+      return { key: "Активация", text: "проверяется сервером активации…", cls: "lic-warn" };
+    }
     switch (snap.activation_state) {
       case "active":
         return { key: "Активирована на", text: here(), cls: "" };
@@ -5697,11 +5701,51 @@
     return { key: "Активация", text: withErr("онлайн-активация не подтверждена"), cls: "lic-warn" };
   }
 
+  // Форма ключа поверх действующей лицензии («Заменить или продлить…»). Удалять
+  // прежнюю лицензию ради нового ключа не нужно: CLI проверяет новый ключ ДО
+  // записи, невалидный прежний не трогает, продление сохраняет активацию.
+  let licenseReplaceOpen = false;
+  // Лицензия есть, но ключ не годится (истёк/отозван/не прошёл проверку) — форма
+  // нового ключа открыта сразу, без лишнего нажатия.
+  // Все статусы «ключ есть, но не действует» — те же, по которым MCP пересобирает
+  // вердикт при замене ключа (licensing._RECHECK_KEYED_STATUSES).
+  const LICENSE_NEEDS_KEY_STATUSES = ["expired", "revoked", "invalid", "not_yet_valid",
+    "device_mismatch"];
+
+  function renderLicenseForm(snapshot) {
+    const status = snapshot.status;
+    const unknown = LICENSE_UNKNOWN_STATUSES.indexOf(status) >= 0;
+    const needsKey = !unknown && LICENSE_NEEDS_KEY_STATUSES.indexOf(status) >= 0;
+    const replacing = !unknown && !needsKey && licenseReplaceOpen;
+    const form = byId("license-form");
+    if (form) form.hidden = !(unknown || needsKey || replacing);
+    const replaceBtn = byId("lic-replace-btn");
+    if (replaceBtn) replaceBtn.hidden = unknown || needsKey || replacing;
+    const cancelBtn = byId("license-form-cancel-btn");
+    if (cancelBtn) cancelBtn.hidden = !replacing;
+    const title = byId("license-form-title");
+    const lead = byId("license-form-lead");
+    const btn = byId("license-activate-btn");
+    if (unknown) {
+      if (title) title.textContent = "Добавить лицензию";
+      if (lead) lead.innerHTML = "Вставьте ключ или укажите файл <code>.lic</code> — " +
+        "диспетчер проверит и активирует его сам.";
+      if (btn) btn.textContent = "Активировать";
+    } else {
+      if (title) title.textContent = needsKey ? "Новый ключ лицензии" : "Заменить или продлить лицензию";
+      if (lead) lead.innerHTML = "Вставьте новый ключ или укажите файл <code>.lic</code> — " +
+        "прежний удалять не нужно. Новый ключ проверяется до записи: если он не подойдёт, " +
+        "останется действующий. Продление той же лицензии сохраняет активацию.";
+      if (btn) btn.textContent = "Сохранить ключ";
+    }
+  }
+
   function renderLicensePane(snapshot) {
     const status = snapshot.status;
     const unknown = LICENSE_UNKNOWN_STATUSES.indexOf(status) >= 0;
     byId("license-active").hidden = unknown;
     byId("license-free").hidden = !unknown;
+    renderLicenseForm(snapshot);
 
     const freeTitle = byId("license-free-title");
     if (freeTitle) {
@@ -5915,25 +5959,54 @@
     await copyText(text);
   }
 
-  /** «Повторить активацию»: немедленная попытка мимо часового интервала MCP. */
+  /** «Повторить активацию»: фоновая попытка мимо часового интервала MCP. Кнопка не
+   *  держит человека, пока MCP ждёт сервер (повторы на сетевом отказе — до ~1,5 мин):
+   *  ответ хаба сразу, строка «Активация» — «проверяется сервером активации…», статус
+   *  опрашивается тем же механизмом, что после записи ключа, итог — тостом. Повторное
+   *  нажатие, пока попытка идёт, новую не запускает. */
+  let licenseRetryPending = false;
+
   async function retryActivation(btn) {
-    if (btn) setButtonBusy(btn, "Активируем…");
+    const running = lastLicense && lastLicense.activation_job &&
+      lastLicense.activation_job.state === "running";
+    if (licenseRetryPending || running) {
+      toast("Активация уже проверяется — дождитесь результата.");
+      return;
+    }
+    licenseRetryPending = true;
+    if (btn) setButtonBusy(btn, "Запускаем…");
     let data = null;
     try {
-      data = await apiSend("POST", "/api/license/refresh");
+      data = await apiSend("POST", "/api/license/refresh", { background: true });
     } catch (e) {
+      licenseRetryPending = false;
       toast(`Повторить активацию не удалось: ${licenseErrorText(e)}`);
       return;
     } finally {
       if (btn) clearButtonBusy(btn);
     }
+    licenseRetryNotify = true;
+    licenseRetryPending = false;
     applyLicenseMutation(data);
-    if (data && (data.activation_state === "active" || (data.activated && !data.activation_state))) {
+    if (!(data && data.activation_job && data.activation_job.state === "running")) {
+      finishLicenseRetry(data);
+    }
+  }
+
+  // Итог фоновой попытки «Повторить активацию» — тостом, один раз.
+  let licenseRetryNotify = false;
+
+  function finishLicenseRetry(fresh) {
+    if (!licenseRetryNotify) return;
+    licenseRetryNotify = false;
+    if (fresh && (fresh.activation_state === "active" ||
+        (fresh.activated && !fresh.activation_state))) {
       toast("Активация подтверждена сервером.");
       return;
     }
-    const why = String((data && data.activation_last_error_message_ru) || "").trim();
-    toast(why ? `Активация не прошла: ${why}` : "Активация пока не подтверждена сервером.");
+    const job = (fresh && fresh.activation_job) || {};
+    const why = String((fresh && fresh.activation_last_error_message_ru) || job.error || "").trim();
+    toast(why ? `Активация не подтверждена: ${why}` : "Активация пока не подтверждена сервером.");
     // после неудачной активации — проба, её класс уйдёт в баннер.
     runNetProbe(null, { quiet: true });
   }
@@ -6196,6 +6269,73 @@
   function applyLicenseMutation(data) {
     applyLicense(data);
     refreshCompanionStatus({ quiet: true });
+    pollLicenseActivation(data);
+  }
+
+  // Активация после записи ключа идёт фоном на хабе: опрашиваем сводку, пока
+  // ``activation_job.state === "running"`` (не дольше LICENSE_ACT_POLL_MAX_MS).
+  const LICENSE_ACT_POLL_MS = 4000;
+  const LICENSE_ACT_POLL_MAX_MS = 200000;
+  let licenseActPollTimer = null;
+  let licenseActPollStarted = 0;
+
+  function pollLicenseActivation(data) {
+    const job = data && data.activation_job;
+    if (!job || job.state !== "running") return;
+    if (!licenseActPollStarted) licenseActPollStarted = Date.now();
+    if (licenseActPollTimer) clearTimeout(licenseActPollTimer);
+    licenseActPollTimer = setTimeout(async () => {
+      licenseActPollTimer = null;
+      if (Date.now() - licenseActPollStarted > LICENSE_ACT_POLL_MAX_MS) {
+        licenseActPollStarted = 0;
+        return;
+      }
+      try {
+        const fresh = await apiGet("/api/license");
+        applyLicense(fresh);
+        const freshJob = fresh && fresh.activation_job;
+        if (freshJob && freshJob.state === "running") {
+          pollLicenseActivation(fresh);
+        } else {
+          licenseActPollStarted = 0;
+          if (licenseRetryNotify) {
+            finishLicenseRetry(fresh);
+          } else if (fresh && fresh.activation_state === "active") {
+            toast("Активация подтверждена сервером");
+          }
+        }
+      } catch (e) {
+        pollLicenseActivation(data);
+      }
+    }, LICENSE_ACT_POLL_MS);
+  }
+
+  /** Текст тоста после записи ключа: что стало с прежним и с активацией. */
+  function licenseStoredToast(data) {
+    const replaced = (data && data.replaced) || {};
+    const online = (data && data.online_activation) || {};
+    let text;
+    if (replaced.kind === "renewal_same_id" || (replaced.kind === "renewal_customer" && replaced.activation_kept)) {
+      text = "Лицензия продлена, активация сохранена";
+    } else if (replaced.previous_license_id) {
+      text = "Лицензия заменена";
+    } else {
+      text = "Ключ сохранён";
+    }
+    const shadow = (data && data.shadow) || {};
+    if (shadow.warning) text += `. Внимание: ${shadow.warning}`;
+    if (online.skipped && data.activation_state !== "active") {
+      text += ". Активация выполняется в фоне — статус обновится сам";
+    } else if (online.ok === false && data.activation_state !== "active") {
+      text += ". Сервер активации пока не подтвердил установку — попытки продолжатся";
+    }
+    return text;
+  }
+
+  function closeLicenseReplaceForm() {
+    licenseReplaceOpen = false;
+    byId("license-token").value = "";
+    if (lastLicense) renderLicenseForm(lastLicense);
   }
 
   function licenseErrorText(e) {
@@ -6217,16 +6357,37 @@
       errorEl.textContent = "Вставьте текст ключа или укажите файл лицензии.";
       return;
     }
-    setButtonBusy(btn, "Активируем…");
+    setButtonBusy(btn, "Сохраняем…");
     try {
       const data = await apiSend("PUT", "/api/license", { token });
       byId("license-token").value = "";
+      licenseReplaceOpen = false;
       applyLicenseMutation(data);
-      toast("Лицензия активирована");
+      toast(licenseStoredToast(data));
     } catch (e) {
       errorEl.textContent = licenseErrorText(e);
+      await refreshLicenseAfterStoreError(e);
     } finally {
       clearButtonBusy(btn);
+    }
+  }
+
+  /** Отказ записи ключа с НЕЯСНЫМ исходом (таймаут CLI, хаб не ответил, 5xx): ключ мог
+   *  успеть сохраниться — экран перечитывает сводку и показывает фактическое состояние.
+   *  Обычный отказ проверки ключа (CLI ответил «не принят») исход знает — без приписки. */
+  async function refreshLicenseAfterStoreError(e) {
+    const unclear = !e || !e.status || e.status >= 500 || !!(e.data && e.data.transient);
+    if (!unclear) return;
+    try {
+      const fresh = await apiGet("/api/license");
+      applyLicense(fresh);
+      const known = LICENSE_UNKNOWN_STATUSES.indexOf(fresh && fresh.status) < 0;
+      if (known && fresh.licensee) {
+        byId("license-error").textContent += ` Сейчас на экране — фактическое состояние ` +
+          `лицензии (${fresh.licensee}).`;
+      }
+    } catch (e) {
+      // сводка тоже недоступна — остаётся текст исходной ошибки
     }
   }
 
@@ -6236,10 +6397,12 @@
     errorEl.textContent = "";
     try {
       const data = await apiSend("POST", "/api/license/file", { path });
+      licenseReplaceOpen = false;
       applyLicenseMutation(data);
-      toast("Лицензия активирована");
+      toast(licenseStoredToast(data));
     } catch (e) {
       errorEl.textContent = licenseErrorText(e);
+      await refreshLicenseAfterStoreError(e);
     }
   }
 
@@ -6271,6 +6434,13 @@
   function setupLicensePane() {
     byId("license-activate-btn").addEventListener("click", activateLicenseToken);
     byId("lic-delete-btn").addEventListener("click", deleteLicense);
+    byId("lic-replace-btn").addEventListener("click", () => {
+      licenseReplaceOpen = true;
+      byId("license-error").textContent = "";
+      if (lastLicense) renderLicenseForm(lastLicense);
+      byId("license-token").focus();
+    });
+    byId("license-form-cancel-btn").addEventListener("click", closeLicenseReplaceForm);
     byId("license-pick-btn").addEventListener("click", async () => {
       const path = await pickPath({
         kind: "file",

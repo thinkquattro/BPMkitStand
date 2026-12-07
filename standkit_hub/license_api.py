@@ -84,6 +84,8 @@ __all__ = [
     "license_store_file",
     "license_deactivate",
     "license_refresh",
+    "activation_job",
+    "start_background_activation",
     "net_probe",
     "last_net_probe",
     "NET_PROBE_TAIL",
@@ -99,6 +101,9 @@ EDITION_FREE = "free"
 #: Хвосты argv — контракт с чужим пакетом, поэтому константы, а не строки по месту.
 LICENSE_INFO_TAIL = ("setup", "license-info", "--json")
 LICENSE_STORE_TAIL = ("setup", "license-store")
+#: Сохранить ключ без синхронной онлайн-активации (MCP новее 07.12.2026); активацию
+#: хаб запускает сам фоном. Старый MCP отвечает отказом argparse — повтор без флага.
+LICENSE_STORE_NO_ACTIVATE = "--no-activate"
 LICENSE_DEACTIVATE_TAIL = ("setup", "license-deactivate", "--json")
 #: проба связи с сервером активации (rc=0 — связь есть, rc=2 — нет).
 NET_PROBE_TAIL = ("setup", "net-probe", "--json")
@@ -123,8 +128,13 @@ STATUS_FILE_SCHEMA = 1
 #: (best-effort активация).
 _CLI_TIMEOUT_S = 60.0
 _CLI_WRITE_TIMEOUT_S = 60.0
-#: Проба сети: до пяти этапов по 8 с у самого CLI плюс холодный старт `.exe`.
-_CLI_PROBE_TIMEOUT_S = 90.0
+#: Проба сети: этапы по таймауту онлайн-активации MCP (15 с по умолчанию) плюс холодный
+#: старт `.exe`.
+_CLI_PROBE_TIMEOUT_S = 120.0
+#: «Повторить активацию» / фоновая активация (`license-info --refresh`): сверка отзыва и
+#: validate с повторами на сетевом отказе (MCP: таймаут операции 15 с, до 3 попыток с
+#: паузами 2 и 5 с) плюс холодный старт `.exe` — до ~2,5 мин в худшем случае.
+_CLI_REFRESH_TIMEOUT_S = 180.0
 
 _DETAIL_LIMIT = 300
 #: Сырая ошибка пробы показывается под «Подробности» — ей можно быть длиннее.
@@ -168,7 +178,11 @@ class LicenseCliError(Exception):
         self.transient = bool(transient)
 
     def to_dict(self) -> dict:
-        return {"ok": False, "error": self.error, "detail": self.detail}
+        out = {"ok": False, "error": self.error, "detail": self.detail}
+        if self.transient:
+            # исход неизвестен (CLI не дождались) -- UI перечитывает фактическое состояние
+            out["transient"] = True
+        return out
 
 
 # ------------------------------------------------------------------------------------
@@ -538,7 +552,7 @@ def license_refresh(settings, *, run: Optional[Callable] = None,
         _cli_or_raise(settings)  # бросает 503 с подсказкой, где задать путь
     try:
         payload = _run_json(settings, LICENSE_REFRESH_TAIL, run=run,
-                            timeout=_CLI_WRITE_TIMEOUT_S,
+                            timeout=_CLI_REFRESH_TIMEOUT_S,
                             failure="CLI BPMkit не выполнил повторную активацию")
     except LicenseCliError as exc:
         if any(m in (exc.detail or "").lower() for m in _ARGPARSE_UNKNOWN_MARKERS):
@@ -630,16 +644,41 @@ def _write_key_file(token: str) -> Path:
 
 
 def _store_from_path(settings, path: Path, *, run: Optional[Callable] = None) -> dict:
+    """`license-store <файл> --json --no-activate`: ключ сохраняется БЕЗ ожидания сети.
+
+    Раньше запись ключа ждала синхронную онлайн-активацию внутри CLI (холодный старт
+    `.exe` + сетевой вызов к серверу активации): при фильтрации трафика до сервера
+    кнопка «Активировать» висела десятки секунд и упиралась в таймаут хаба, хотя ключ
+    уже был сохранён. Теперь сохранение — отдельно, активация — фоном
+    (`start_background_activation`). MCP старше флага `--no-activate` отвечает отказом
+    argparse — тогда один повтор прежним вызовом (активация синхронно, как раньше).
+    """
     argv_tail = list(LICENSE_STORE_TAIL) + [str(path), "--json"]
+    try:
+        return _run_json(settings, argv_tail[:-1] + [LICENSE_STORE_NO_ACTIVATE, "--json"],
+                         run=run,
+                         timeout=_CLI_WRITE_TIMEOUT_S,
+                         failure="CLI BPMkit не принял лицензионный ключ")
+    except LicenseCliError as exc:
+        if not any(m in (exc.detail or "").lower() for m in _ARGPARSE_UNKNOWN_MARKERS):
+            raise
     return _run_json(settings, argv_tail, run=run, timeout=_CLI_WRITE_TIMEOUT_S,
                      failure="CLI BPMkit не принял лицензионный ключ")
 
 
-def license_store_token(settings, token: str, *, run: Optional[Callable] = None) -> dict:
+def license_store_token(settings, token: str, *, run: Optional[Callable] = None,
+                        background: bool = True) -> dict:
     """Записать ключ, полученный текстом (`PUT /api/license`).
 
     Ключ уходит в CLI ФАЙЛОМ, а не аргументом: командная строка чужого процесса
     видна всей машине. Файл удаляется в `finally` при любом исходе.
+
+    Замена ключа поверх действующего — штатный путь (удалять прежний не нужно):
+    CLI проверяет НОВЫЙ ключ до записи, невалидный прежний не трогает; поле
+    `replaced` ответа говорит, сохранена ли активация (продление той же лицензии).
+    Свежая сводка из ответа CLI (`summary`) сразу кладётся в кэш — второй холодный
+    запуск CLI ради показа результата не нужен. Если CLI сохранил ключ без активации
+    (`online_activation.skipped`), активация запускается фоном (`background=True`).
     """
     text = (token or "").strip()
     if not text:
@@ -648,10 +687,88 @@ def license_store_token(settings, token: str, *, run: Optional[Callable] = None)
     path = _write_key_file(text)
     try:
         payload = _store_from_path(settings, path, run=run)
+    except LicenseCliError:
+        # Отказ (особенно таймаут CLI) не значит «ключ не записан»: сводка прежнего ключа
+        # из кэша здесь была бы ложью — следующее чтение обязано спросить CLI заново.
+        invalidate_cache()
+        raise
     finally:
         _unlink_quietly(path)
     invalidate_cache()
+    reset_net_probe()
+    summary = payload.get("summary")
+    if isinstance(summary, dict):
+        cli, source = _resolve_cli(settings)
+        if cli:
+            snapshot = _companion_snapshot(summary, cli, source)
+            snapshot["ok"] = True
+            _cache_put(tuple(cli) + LICENSE_INFO_TAIL, snapshot, CACHE_TTL_SEC)
+            _remember_good(snapshot)
+    online = payload.get("online_activation")
+    if background and isinstance(online, dict) and online.get("skipped"):
+        start_background_activation(settings, run=run, rerun_if_running=True)
     return payload
+
+
+# ------------------------------------------------------------------------------------
+# Фоновая активация после записи ключа
+# ------------------------------------------------------------------------------------
+_activation_lock = threading.Lock()
+_activation_job: dict = {}
+
+
+def activation_job() -> Optional[dict]:
+    """Состояние фоновой активации этого процесса хаба (копия) или `None`.
+
+    `state`: `running` | `done` | `failed`; `started_at`/`finished_at` (ISO UTC);
+    `ok` — сервер подтвердил установку; `error` — текст отказа CLI (сеть сюда не
+    попадает: итог сетевой попытки — в полях `activation_*` самой сводки).
+    """
+    with _activation_lock:
+        return dict(_activation_job) if _activation_job else None
+
+
+def start_background_activation(settings, *, run: Optional[Callable] = None,
+                                rerun_if_running: bool = False) -> bool:
+    """Запустить `license-info --json --refresh` в фоновом потоке хаба.
+
+    Хаб — долгоживущий процесс, поэтому поток доживает до ответа сервера (в отличие
+    от потока внутри короткого CLI). Один запуск за раз: повторный вызов, пока
+    первый идёт, новый поток не запускает и возвращает False. С
+    `rerun_if_running=True` (записан НОВЫЙ ключ) идущая попытка помечается
+    «повторить после текущей»: её ответ относится к прежнему ключу, и без повтора
+    новый ключ остался бы без активации до часового цикла MCP. Итог — свежая сводка
+    в кэше (`license_refresh`) и запись в `activation_job()`.
+    """
+    with _activation_lock:
+        if _activation_job.get("state") == "running":
+            if rerun_if_running:
+                _activation_job["rerun"] = True
+            return False
+        _activation_job.clear()
+        _activation_job.update({"state": "running", "started_at": _now_iso_utc()})
+
+    def _worker():
+        while True:
+            result = {"state": "failed", "ok": False, "error": ""}
+            try:
+                snapshot = license_refresh(settings, run=run)
+                result = {"state": "done",
+                          "ok": snapshot.get("activation_state") == "active", "error": ""}
+            except LicenseCliError as exc:
+                result["error"] = ": ".join(x for x in (exc.error, exc.detail) if x)
+            except Exception as exc:  # noqa: BLE001 — поток не вправе умереть молча
+                result["error"] = f"{type(exc).__name__}: {exc}"
+            with _activation_lock:
+                if _activation_job.pop("rerun", False):
+                    continue  # ключ сменили во время попытки — ещё одна, уже для нового
+                result["finished_at"] = _now_iso_utc()
+                _activation_job.update(result)
+                return
+
+    thread = threading.Thread(target=_worker, name="license-activation", daemon=True)
+    thread.start()
+    return True
 
 
 def license_store_file(settings, path: str, *, run: Optional[Callable] = None) -> dict:
