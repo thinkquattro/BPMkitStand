@@ -596,6 +596,12 @@ INSTALLER_LOG_DEFERRED_PREFIX = "BPMKIT_DEFERRED:"
 #: удалась посреди установки): поставка может быть смешанной.
 INSTALLER_LOG_PARTIAL = "BPMKIT_PARTIAL:"
 
+#: ASCII-метка установщика: BPMkit стоит «для всех пользователей», а тихий запуск шёл без прав
+#: администратора — ставить поверх нельзя, установщик ничего не тронул и вышел с кодом 1.
+#: Это не неудача версии и не «подождём»: канал сам такую установку не обновит, нужен человек
+#: с правами администратора.
+INSTALLER_LOG_NEEDS_ADMIN = "BPMKIT_NEEDS_ADMIN:"
+
 #: Сколько последних байт журнала установщика читать (причина отказа — в конце).
 _INSTALLER_LOG_TAIL = 256 * 1024
 
@@ -628,6 +634,11 @@ def _installer_refused_by_server(log_path) -> bool:
         if INSTALLER_LOG_CANCELLED in content and INSTALLER_LOG_SERVER in content:
             return True
     return False
+
+
+def _installer_needs_admin(log_path) -> bool:
+    """Установщик отказал: установка «для всех», а прав администратора нет."""
+    return any(INSTALLER_LOG_NEEDS_ADMIN in content for content in _installer_log_tail(log_path))
 
 
 def _installer_reported_partial(log_path) -> bool:
@@ -774,7 +785,10 @@ def reconcile_pending(state, *, now=None) -> Optional[dict]:
       `install_unverified` (считается неудачей версии, ожидание не вечное);
     * поставка осталась прежней, а установщик отказал из-за работающего сервера (его
       журнал: маркер `BPMKIT_DEFERRED: server_running`, запасной — русская строка
-      отказа) — `install_deferred`: неудачей версии не считается, поставим в окно простоя.
+      отказа) — `install_deferred`: неудачей версии не считается, поставим в окно простоя;
+    * установщик отказал меткой `BPMKIT_NEEDS_ADMIN` (BPMkit стоит «для всех», прав нет) —
+      `elevation_required`: неудачей версии не считается, автоматика её не повторяет, человек
+      видит, что обновить нужно от имени администратора.
 
     * установщик закончил, `manifest.json` — поставленная версия: поставка сверяется
       целиком (`verify_delivery`); сошлось — `installed` (событие `applied`, `verified_at`,
@@ -785,7 +799,8 @@ def reconcile_pending(state, *, now=None) -> Optional[dict]:
 
     Подтверждение установщиком записывает `releases.current` (сам установщик состояние
     канала не трогает). Возвращает `{"kind": "confirmed"|"installed"|"install_partial"|
-    "install_failed"|"install_unverified"|"install_deferred"}` или `None` (нечего делать).
+    "install_failed"|"install_unverified"|"install_deferred"|"elevation_required"}` или `None`
+    (нечего делать).
     """
     record = pending_record(state)
     if record is None:
@@ -844,6 +859,17 @@ def reconcile_pending(state, *, now=None) -> Optional[dict]:
                                 previous_sha256=record.get("previous_sha256"),
                                 previous_version=record.get("previous_version"))
         return _install_partial(state, record, applied, at, check, log=launched.get("log"))
+    if _installer_needs_admin(launched.get("log")):
+        rel["auto"] = None
+        _event(rel, "elevation_required", src=record.get("previous_version"), dst=applied,
+               at=at, log=launched.get("log"))
+        state.mark("releases", "skipped",
+                   f"Версия {applied} не установлена: BPMkit установлен для всех пользователей "
+                   f"компьютера, и обновить его можно только с правами администратора. "
+                   f"Запустите установщик BPMkit и согласитесь на запрос прав администратора "
+                   f"(или попросите администратора компьютера).")
+        state.save()
+        return {"kind": "elevation_required", "version": applied}
     if _installer_refused_by_server(launched.get("log")):
         # Установщик отказал из-за работающего MCP-сервера (так говорит его журнал) —
         # это не неудача версии: ожидание снимается БЕЗ счёта, поставим в следующее окно

@@ -3410,6 +3410,7 @@
     if (event.kind === "rollback_failed") return `Версия ${from} не запустилась, откатить её не удалось — переустановите BPMkit`;
     if (event.kind === "install_unverified") return `Автоматическую установку версии ${to} не удалось подтвердить${when} — проверьте установку BPMkit`;
     if (event.kind === "install_deferred") return `Установка версии ${to} отложена${when}: файл MCP-сервера был занят`;
+    if (event.kind === "elevation_required") return `Версия ${to} не установлена${when}: BPMkit стоит для всех пользователей — запустите установщик и согласитесь на запрос прав администратора`;
     if (event.kind === "install_started") return `Запущена автоматическая установка версии ${to}${when}`;
     if (event.kind === "install_partial") return `Автоматическая установка версии ${to} не завершилась${when} — поставка смешанная, установка будет повторена`;
     if (event.kind === "manual_rollback") return `Версия ${from} откачена вручную${when} — автоматически не ставится`;

@@ -1280,6 +1280,26 @@ def test_installer_ascii_deferred_marker_is_primary(env, tmp_path):
     assert not state.releases.get("auto_failures")
 
 
+def test_installer_needs_admin_marker_is_elevation_required(env, tmp_path):
+    """Тихий личный запуск поверх установки «для всех»: метка `BPMKIT_NEEDS_ADMIN` —
+    `elevation_required` с понятным текстом, неудачей версии не считается."""
+    state, _ctx, binary, _m = env
+    log = tmp_path / "installer_setup.log"
+    log.write_bytes(b"Log opened.\r\n" * 50
+                    + b"2026-12-07 11:00:02.100   BPMKIT_NEEDS_ADMIN: machine_install\r\n")
+    _pending(state, binary)
+    state.releases["installer_launched"] = {"pid": 0, "log": str(log),
+                                            "launched_at": "2026-10-20T11:00:00Z"}
+
+    result = autoupdate.reconcile_pending(state, now=NOW)
+
+    assert result["kind"] == "elevation_required"
+    assert not state.releases.get("auto_failures")
+    assert state.releases["auto"] is None
+    assert "администратора" in state.data["releases"]["last_detail"]
+    assert state.data["releases"]["last_status"] == "skipped"
+
+
 def test_mutex_at_reconcile_time_does_not_excuse_failed_install(env, monkeypatch, tmp_path):
     """Сервер поднялся уже после работы установщика: мьютекс в момент сверки ничего не
     доказывает — неудача версии считается."""
