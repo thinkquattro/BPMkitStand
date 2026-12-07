@@ -1165,13 +1165,15 @@ def _clear_bad_versions(state, *, version: Optional[str]) -> dict:
     def _hit(item) -> bool:
         return not wanted or _same_version(item, wanted)
 
+    elevation = str(rel.get("elevation_required_version") or "").strip()
     cleared = sorted({item for item in bad if _hit(item)}
-                     | {item for item in failures if _hit(item)},
+                     | {item for item in failures if _hit(item)}
+                     | ({elevation} if elevation and _hit(elevation) else set()),
                      key=releases.parse_version)
     rel["bad_versions"] = [item for item in bad if not _hit(item)]
     rel["auto_failures"] = {key: value for key, value in failures.items() if not _hit(key)}
     # явное действие пользователя снимает и запрет «нужны права администратора»
-    if rel.get("elevation_required_version") and _hit(rel["elevation_required_version"]):
+    if elevation and _hit(elevation):
         rel["elevation_required_version"] = None
     state.save()
     return {"cleared": cleared, "bad_versions": list(rel["bad_versions"]),

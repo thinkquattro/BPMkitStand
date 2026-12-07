@@ -1307,6 +1307,11 @@ def test_installer_needs_admin_marker_is_elevation_required(env, tmp_path, monke
     assert (payload["decision"], payload["reason"]) == ("skipped", "machine_scope")
     assert not [c for c in calls.log if c[0] == "apply_installer"]
 
+    # явная очистка запретов снимает и этот запрет; ответ -- не «нечего снимать»
+    out = autoupdate._clear_bad_versions(state, version="1.3.20")
+    assert out["reason"] == "bad_versions_cleared" and "1.3.20" in out["cleared"]
+    assert not state.releases.get("elevation_required_version")
+
     # строгая метка: подстрока посреди строки -- не она
     other = tmp_path / "other.log"
     other.write_bytes(b"x BPMKIT_NEEDS_ADMIN: machine_install_old y\r\n")
