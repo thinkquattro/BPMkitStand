@@ -650,6 +650,11 @@ def test_license_ui_talks_to_license_routes():
     assert 'apiSend("DELETE", "/api/license")' in js
     # Ключ уезжает телом PUT (не query-параметром — он попал бы в лог доступа).
     assert 'apiSend("PUT", "/api/license", { token })' in js
+    # Отказ записи ключа (таймаут CLI) — экран перечитывает фактическую сводку.
+    assert "refreshLicenseAfterStoreError" in js
+    # Форма нового ключа открыта для ВСЕХ «ключ есть, но не действует».
+    for status in ("expired", "revoked", "invalid", "not_yet_valid", "device_mismatch"):
+        assert f'"{status}"' in js.split("LICENSE_NEEDS_KEY_STATUSES = [", 1)[1].split("]", 1)[0]
 
 
 def test_license_banners_and_statusline_exist():
@@ -860,3 +865,13 @@ def test_store_falls_back_for_mcp_without_no_activate(cli_path, tmp_path, monkey
     assert "--no-activate" in runs.calls[0]
     assert "--no-activate" not in runs.calls[1]
     assert started == []
+
+    # Таймаут записи: ключ мог успеть сохраниться — сводка прежнего ключа из кэша не
+    # отдаётся, следующее чтение спрашивает CLI заново.
+    info = _Runs((0, json.dumps(INFO_OK), ""))
+    license_api.license_info(_settings(cli_path), run=info)
+    timeout = _Runs((-1, "", "CLI не ответил за 60 с"))
+    with pytest.raises(license_api.LicenseCliError):
+        license_api.license_store_token(_settings(cli_path), FAKE_KEY, run=timeout)
+    license_api.license_info(_settings(cli_path), run=info)
+    assert len(info.calls) == 2, "после отказа записи сводка взята из кэша прежнего ключа"

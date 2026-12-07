@@ -678,6 +678,11 @@ def license_store_token(settings, token: str, *, run: Optional[Callable] = None,
     path = _write_key_file(text)
     try:
         payload = _store_from_path(settings, path, run=run)
+    except LicenseCliError:
+        # Отказ (особенно таймаут CLI) не значит «ключ не записан»: сводка прежнего ключа
+        # из кэша здесь была бы ложью — следующее чтение обязано спросить CLI заново.
+        invalidate_cache()
+        raise
     finally:
         _unlink_quietly(path)
     invalidate_cache()

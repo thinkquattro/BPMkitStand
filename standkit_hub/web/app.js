@@ -5706,7 +5706,10 @@
   let licenseReplaceOpen = false;
   // Лицензия есть, но ключ не годится (истёк/отозван/не прошёл проверку) — форма
   // нового ключа открыта сразу, без лишнего нажатия.
-  const LICENSE_NEEDS_KEY_STATUSES = ["expired", "revoked", "invalid"];
+  // Все статусы «ключ есть, но не действует» — те же, по которым MCP пересобирает
+  // вердикт при замене ключа (licensing._RECHECK_KEYED_STATUSES).
+  const LICENSE_NEEDS_KEY_STATUSES = ["expired", "revoked", "invalid", "not_yet_valid",
+    "device_mismatch"];
 
   function renderLicenseForm(snapshot) {
     const status = snapshot.status;
@@ -6285,6 +6288,8 @@
     } else {
       text = "Ключ сохранён";
     }
+    const shadow = (data && data.shadow) || {};
+    if (shadow.warning) text += `. Внимание: ${shadow.warning}`;
     if (online.skipped && data.activation_state !== "active") {
       text += ". Активация выполняется в фоне — статус обновится сам";
     } else if (online.ok === false && data.activation_state !== "active") {
@@ -6327,8 +6332,25 @@
       toast(licenseStoredToast(data));
     } catch (e) {
       errorEl.textContent = licenseErrorText(e);
+      await refreshLicenseAfterStoreError();
     } finally {
       clearButtonBusy(btn);
+    }
+  }
+
+  /** Отказ записи ключа (в т.ч. таймаут CLI): ключ мог успеть сохраниться — экран
+   *  перечитывает сводку и показывает фактическое состояние, а не только ошибку. */
+  async function refreshLicenseAfterStoreError() {
+    try {
+      const fresh = await apiGet("/api/license");
+      applyLicense(fresh);
+      const known = LICENSE_UNKNOWN_STATUSES.indexOf(fresh && fresh.status) < 0;
+      if (known && fresh.licensee) {
+        byId("license-error").textContent += ` Сейчас на экране — фактическое состояние ` +
+          `лицензии (${fresh.licensee}).`;
+      }
+    } catch (e) {
+      // сводка тоже недоступна — остаётся текст исходной ошибки
     }
   }
 
@@ -6343,6 +6365,7 @@
       toast(licenseStoredToast(data));
     } catch (e) {
       errorEl.textContent = licenseErrorText(e);
+      await refreshLicenseAfterStoreError();
     }
   }
 
