@@ -71,8 +71,10 @@ INFO_OK = {
 def _clean_cache():
     """Кэш модульный — соседние тесты не имеют права видеть чужую сводку."""
     license_api.invalidate_cache()
+    license_api._activation_job.clear()
     yield
     license_api.invalidate_cache()
+    license_api._activation_job.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -633,7 +635,9 @@ def test_license_pane_markup_exists():
     for node in ("license-active", "license-free", "lic-licensee", "lic-tier",
                  "lic-state", "lic-until", "lic-activated", "lic-source",
                  "lic-delete-btn", "license-token", "license-drop",
-                 "license-pick-btn", "license-activate-btn"):
+                 "license-pick-btn", "license-activate-btn",
+                 # замена/продление поверх действующей лицензии без удаления
+                 "license-form", "lic-replace-btn", "license-form-cancel-btn"):
         assert f'id="{node}"' in html, f"узел экрана лицензии потерян: {node}"
 
 
@@ -798,3 +802,61 @@ def test_invalidate_cache_removes_status_file(cli_path):
     assert not license_api.status_file_path().exists()
     license_api.invalidate_cache()  # повтор без файла не падает
 
+
+
+# ------------------------------------------------------------------------------------
+# Запись ключа без ожидания сети, активация фоном
+# ------------------------------------------------------------------------------------
+def _wait_activation_job(timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        job = license_api.activation_job()
+        if job and job.get("state") != "running":
+            return job
+        time.sleep(0.02)
+    return license_api.activation_job()
+
+
+def test_store_saves_without_network_and_activates_in_background(cli_path, tmp_path,
+                                                                 monkeypatch):
+    """Ключ пишется `license-store … --no-activate --json` (CLI не ждёт сервер
+    активации), сводка из ответа сразу в кэше -- второго запуска CLI ради показа нет,
+    а активация идёт фоном (`license-info --json --refresh`) и отражается в activation_job."""
+    monkeypatch.setattr(license_api, "bpmkit_config_dir", lambda: tmp_path / "cfg")
+    pending = dict(INFO_OK, activated=False, activation_state="pending")
+    active = dict(INFO_OK, activation_state="active")
+    store_reply = {"ok": True, "online_activation": {"ok": None, "skipped": True},
+                   "replaced": {"kind": "other"}, "summary": pending}
+    runs = _Runs((0, json.dumps(store_reply), ""), (0, json.dumps(active), ""))
+
+    result = license_api.license_store_token(_settings(cli_path), FAKE_KEY, run=runs)
+
+    assert result["replaced"] == {"kind": "other"}
+    store_argv = runs.calls[0]
+    assert store_argv[2] == "license-store" and "--no-activate" in store_argv
+    assert store_argv[-1] == "--json"
+    job = _wait_activation_job()
+    assert job["state"] == "done" and job["ok"] is True, job
+    assert runs.calls[1][-3:] == ["license-info", "--json", "--refresh"]
+    # свежая сводка -- из кэша, без нового запуска CLI
+    snapshot = license_api.license_info(_settings(cli_path), run=runs)
+    assert snapshot["activation_state"] == "active"
+    assert len(runs.calls) == 2
+
+
+def test_store_falls_back_for_mcp_without_no_activate(cli_path, tmp_path, monkeypatch):
+    """MCP старше флага отвечает отказом argparse -- один повтор прежним вызовом
+    (активация синхронно, как раньше); фоновая активация не запускается."""
+    monkeypatch.setattr(license_api, "bpmkit_config_dir", lambda: tmp_path / "cfg")
+    started = []
+    monkeypatch.setattr(license_api, "start_background_activation",
+                        lambda *a, **k: started.append(1))
+    runs = _Runs((2, "", "main.py: error: unrecognized arguments: --no-activate"),
+                 (0, json.dumps({"ok": True, "online_activation": {"ok": True}}), ""))
+
+    result = license_api.license_store_token(_settings(cli_path), FAKE_KEY, run=runs)
+
+    assert result["ok"] is True
+    assert "--no-activate" in runs.calls[0]
+    assert "--no-activate" not in runs.calls[1]
+    assert started == []
