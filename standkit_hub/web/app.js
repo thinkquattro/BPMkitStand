@@ -6365,15 +6365,18 @@
       toast(licenseStoredToast(data));
     } catch (e) {
       errorEl.textContent = licenseErrorText(e);
-      await refreshLicenseAfterStoreError();
+      await refreshLicenseAfterStoreError(e);
     } finally {
       clearButtonBusy(btn);
     }
   }
 
-  /** Отказ записи ключа (в т.ч. таймаут CLI): ключ мог успеть сохраниться — экран
-   *  перечитывает сводку и показывает фактическое состояние, а не только ошибку. */
-  async function refreshLicenseAfterStoreError() {
+  /** Отказ записи ключа с НЕЯСНЫМ исходом (таймаут CLI, хаб не ответил, 5xx): ключ мог
+   *  успеть сохраниться — экран перечитывает сводку и показывает фактическое состояние.
+   *  Обычный отказ проверки ключа (CLI ответил «не принят») исход знает — без приписки. */
+  async function refreshLicenseAfterStoreError(e) {
+    const unclear = !e || !e.status || e.status >= 500 || !!(e.data && e.data.transient);
+    if (!unclear) return;
     try {
       const fresh = await apiGet("/api/license");
       applyLicense(fresh);
@@ -6398,7 +6401,7 @@
       toast(licenseStoredToast(data));
     } catch (e) {
       errorEl.textContent = licenseErrorText(e);
-      await refreshLicenseAfterStoreError();
+      await refreshLicenseAfterStoreError(e);
     }
   }
 

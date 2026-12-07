@@ -650,8 +650,11 @@ def test_license_ui_talks_to_license_routes():
     assert 'apiSend("DELETE", "/api/license")' in js
     # Ключ уезжает телом PUT (не query-параметром — он попал бы в лог доступа).
     assert 'apiSend("PUT", "/api/license", { token })' in js
-    # Отказ записи ключа (таймаут CLI) — экран перечитывает фактическую сводку.
-    assert "refreshLicenseAfterStoreError" in js
+    # Отказ записи ключа с неясным исходом (таймаут CLI) — экран перечитывает фактическую
+    # сводку; обычный отказ проверки ключа — без приписки.
+    assert "refreshLicenseAfterStoreError(e)" in js
+    unclear = js.split("async function refreshLicenseAfterStoreError(e)", 1)[1][:400]
+    assert "transient" in unclear and "if (!unclear) return;" in unclear
     # Форма нового ключа открыта для ВСЕХ «ключ есть, но не действует».
     for status in ("expired", "revoked", "invalid", "not_yet_valid", "device_mismatch"):
         assert f'"{status}"' in js.split("LICENSE_NEEDS_KEY_STATUSES = [", 1)[1].split("]", 1)[0]
@@ -850,6 +853,30 @@ def test_store_saves_without_network_and_activates_in_background(cli_path, tmp_p
     assert snapshot["activation_state"] == "active"
     assert len(runs.calls) == 2
 
+    # Гонка: ключ записан, пока идёт «Повторить активацию» по прежнему ключу -- после
+    # текущей попытки запускается ещё одна (для нового ключа), а не теряется.
+    gate = threading.Event()
+    refreshes = []
+
+    def _run(argv):
+        if "--refresh" in argv:
+            refreshes.append(1)
+            if len(refreshes) == 1:
+                gate.wait(5)
+            return 0, json.dumps(active), ""
+        return 0, json.dumps(store_reply), ""
+
+    license_api._activation_job.clear()
+    assert license_api.start_background_activation(_settings(cli_path), run=_run) is True
+    time.sleep(0.1)
+    license_api.license_store_token(_settings(cli_path), FAKE_KEY, run=_run)
+    # повторное «Повторить активацию», пока идёт, повтор НЕ заказывает
+    assert license_api.start_background_activation(_settings(cli_path), run=_run) is False
+    gate.set()
+    job = _wait_activation_job()
+    assert job["state"] == "done", job
+    assert len(refreshes) == 2, "после записи ключа во время попытки нужна ещё одна"
+
 
 def test_store_falls_back_for_mcp_without_no_activate(cli_path, tmp_path, monkeypatch):
     """MCP старше флага отвечает отказом argparse -- один повтор прежним вызовом
@@ -873,7 +900,8 @@ def test_store_falls_back_for_mcp_without_no_activate(cli_path, tmp_path, monkey
     info = _Runs((0, json.dumps(INFO_OK), ""))
     license_api.license_info(_settings(cli_path), run=info)
     timeout = _Runs((-1, "", "CLI не ответил за 60 с"))
-    with pytest.raises(license_api.LicenseCliError):
+    with pytest.raises(license_api.LicenseCliError) as err:
         license_api.license_store_token(_settings(cli_path), FAKE_KEY, run=timeout)
+    assert err.value.to_dict().get("transient") is True  # UI перечитает фактическое состояние
     license_api.license_info(_settings(cli_path), run=info)
     assert len(info.calls) == 2, "после отказа записи сводка взята из кэша прежнего ключа"

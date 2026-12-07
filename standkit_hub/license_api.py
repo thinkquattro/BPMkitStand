@@ -178,7 +178,11 @@ class LicenseCliError(Exception):
         self.transient = bool(transient)
 
     def to_dict(self) -> dict:
-        return {"ok": False, "error": self.error, "detail": self.detail}
+        out = {"ok": False, "error": self.error, "detail": self.detail}
+        if self.transient:
+            # исход неизвестен (CLI не дождались) -- UI перечитывает фактическое состояние
+            out["transient"] = True
+        return out
 
 
 # ------------------------------------------------------------------------------------
@@ -702,7 +706,7 @@ def license_store_token(settings, token: str, *, run: Optional[Callable] = None,
             _remember_good(snapshot)
     online = payload.get("online_activation")
     if background and isinstance(online, dict) and online.get("skipped"):
-        start_background_activation(settings, run=run)
+        start_background_activation(settings, run=run, rerun_if_running=True)
     return payload
 
 
@@ -724,33 +728,43 @@ def activation_job() -> Optional[dict]:
         return dict(_activation_job) if _activation_job else None
 
 
-def start_background_activation(settings, *, run: Optional[Callable] = None) -> bool:
+def start_background_activation(settings, *, run: Optional[Callable] = None,
+                                rerun_if_running: bool = False) -> bool:
     """Запустить `license-info --json --refresh` в фоновом потоке хаба.
 
     Хаб — долгоживущий процесс, поэтому поток доживает до ответа сервера (в отличие
     от потока внутри короткого CLI). Один запуск за раз: повторный вызов, пока
-    первый идёт, ничего не делает и возвращает False. Итог — свежая сводка в кэше
-    (`license_refresh`) и запись в `activation_job()`.
+    первый идёт, новый поток не запускает и возвращает False. С
+    `rerun_if_running=True` (записан НОВЫЙ ключ) идущая попытка помечается
+    «повторить после текущей»: её ответ относится к прежнему ключу, и без повтора
+    новый ключ остался бы без активации до часового цикла MCP. Итог — свежая сводка
+    в кэше (`license_refresh`) и запись в `activation_job()`.
     """
     with _activation_lock:
         if _activation_job.get("state") == "running":
+            if rerun_if_running:
+                _activation_job["rerun"] = True
             return False
         _activation_job.clear()
         _activation_job.update({"state": "running", "started_at": _now_iso_utc()})
 
     def _worker():
-        result = {"state": "failed", "ok": False, "error": ""}
-        try:
-            snapshot = license_refresh(settings, run=run)
-            result = {"state": "done", "ok": snapshot.get("activation_state") == "active",
-                      "error": ""}
-        except LicenseCliError as exc:
-            result["error"] = ": ".join(x for x in (exc.error, exc.detail) if x)
-        except Exception as exc:  # noqa: BLE001 — поток не вправе умереть молча
-            result["error"] = f"{type(exc).__name__}: {exc}"
-        result["finished_at"] = _now_iso_utc()
-        with _activation_lock:
-            _activation_job.update(result)
+        while True:
+            result = {"state": "failed", "ok": False, "error": ""}
+            try:
+                snapshot = license_refresh(settings, run=run)
+                result = {"state": "done",
+                          "ok": snapshot.get("activation_state") == "active", "error": ""}
+            except LicenseCliError as exc:
+                result["error"] = ": ".join(x for x in (exc.error, exc.detail) if x)
+            except Exception as exc:  # noqa: BLE001 — поток не вправе умереть молча
+                result["error"] = f"{type(exc).__name__}: {exc}"
+            with _activation_lock:
+                if _activation_job.pop("rerun", False):
+                    continue  # ключ сменили во время попытки — ещё одна, уже для нового
+                result["finished_at"] = _now_iso_utc()
+                _activation_job.update(result)
+                return
 
     thread = threading.Thread(target=_worker, name="license-activation", daemon=True)
     thread.start()
