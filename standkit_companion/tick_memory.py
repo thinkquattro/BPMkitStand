@@ -36,9 +36,10 @@ import hashlib
 import json
 import math
 import os
-import tempfile
 from pathlib import Path
 from typing import Iterable, Optional
+
+from standkit.tempfiles import create_exclusive
 
 __all__ = [
     "FILE_NAME",
@@ -120,8 +121,9 @@ def record(path, cycle: str, *, at: float, outcome: dict, fingerprint_value: str
         cycles = load(target)
         cycles[str(cycle)] = entry
         target.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=".companion-ticks.", suffix=".tmp",
-                                   dir=str(target.parent))
+        # Не tempfile.mkstemp: в каталоге без права записи на Windows он не возвращается
+        # (повтор до os.TMP_MAX) — см. standkit.tempfiles.
+        fd, tmp = create_exclusive(target.parent, prefix=".companion-ticks.", suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump({"schema": SCHEMA, "cycles": cycles}, fh, ensure_ascii=False)

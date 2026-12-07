@@ -97,6 +97,32 @@ def test_install_dir_writable(tmp_path):
     assert autoupdate.install_dir_writable("") is False
 
 
+@pytest.mark.parametrize("error", [PermissionError, FileExistsError])
+def test_install_dir_writable_denied_is_bounded(tmp_path, monkeypatch, error):
+    """Каталог без права записи (установка «для всех» в Program Files) — конечное число
+    попыток и «нет», без `tempfile.mkstemp`: тот на Windows принимает отказ в доступе за
+    занятое имя и перебирает до `os.TMP_MAX` (2^31 у UCRT) — фоновая проверка обновлений
+    грузила ядро на 100 %."""
+    binary = tmp_path / "server" / "bpmkit.exe"
+    binary.parent.mkdir()
+    calls = []
+
+    def denied(path, flags, mode=0o777):
+        calls.append(path)
+        raise error(13, "Access is denied", path)
+
+    def no_mkstemp(*args, **kwargs):
+        raise AssertionError("проба записи не должна звать tempfile.mkstemp")
+
+    monkeypatch.setattr(autoupdate.os, "open", denied)
+    monkeypatch.setattr("tempfile.mkstemp", no_mkstemp)
+
+    assert autoupdate.install_dir_writable(binary) is False
+    expected = 1 if error is PermissionError else autoupdate.WRITE_PROBE_ATTEMPTS
+    assert len(calls) == expected
+    assert list(binary.parent.iterdir()) == []
+
+
 # --------------------------------------------------------------------------------------
 # Исполнитель
 # --------------------------------------------------------------------------------------
@@ -290,6 +316,11 @@ def test_execute_notify_prepares_without_installing(env, monkeypatch):
     state, ctx, _binary, _marker = env
     calls = _Calls()
     _stub_channel(monkeypatch, calls)
+
+    def no_probe(binary):
+        raise AssertionError("в notify каталог установки на запись не проверяется")
+
+    monkeypatch.setattr(autoupdate, "install_dir_writable", no_probe)
 
     payload = _run(state, ctx, settings=_settings(update_mode="notify"))
 

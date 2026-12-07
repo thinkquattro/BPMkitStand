@@ -102,13 +102,13 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 from standkit.platform import is_alive
+from standkit.tempfiles import EXCLUSIVE_ATTEMPTS, create_exclusive
 
 from . import fsutil, mcp_mutex, releases
 from .errors import ChannelError, CompanionError
@@ -439,20 +439,37 @@ def self_relocate_active(binary_path) -> bool:
     return not mcp_mutex.pinned_server_running()
 
 
+#: Сколько имён пробует проба записи каталога установки (`standkit.tempfiles`): повтор — только
+#: при совпадении имени; отказ в доступе — сразу «нет».
+WRITE_PROBE_ATTEMPTS = EXCLUSIVE_ATTEMPTS
+WRITE_PROBE_PREFIX = ".bpmkit-write-probe-"
+
+
 def install_dir_writable(binary_path) -> bool:
     """Доступен ли каталог бинаря MCP на запись БЕЗ повышения прав.
 
-    Проверяется созданием временного файла, а не `os.access`: на Windows права решают
-    ACL каталога, которые `os.access` не читает. Каталога нет — «нет».
+    Проверяется созданием файла, а не `os.access`: на Windows права решают ACL каталога,
+    которые `os.access` не читает. Каталога нет — «нет».
+
+    НЕ через `tempfile.mkstemp`: на Windows он принимает `PermissionError` за «имя занято
+    каталогом» и перебирает имена до `os.TMP_MAX` (2 147 483 647 у UCRT) — в каталоге без
+    права записи (установка «для всех пользователей» в Program Files) это бесконечный цикл
+    на 100 % ядра. Здесь — `standkit.tempfiles.create_exclusive`: не больше
+    `WRITE_PROBE_ATTEMPTS` попыток `O_CREAT|O_EXCL`; любой отказ, кроме совпадения имени, —
+    сразу «нет».
     """
     text = str(binary_path or "").strip()
     if not text:
         return False
     directory = Path(text).parent
-    if not directory.is_dir():
+    try:
+        if not directory.is_dir():
+            return False
+    except OSError:
         return False
     try:
-        fd, name = tempfile.mkstemp(prefix=".bpmkit-write-probe-", dir=str(directory))
+        fd, name = create_exclusive(directory, prefix=WRITE_PROBE_PREFIX,
+                                    attempts=WRITE_PROBE_ATTEMPTS)
     except OSError:
         return False
     try:
@@ -1385,15 +1402,19 @@ def _evaluate(state, ctx, settings, check: dict, binary: Path, moment) -> tuple:
     failures = rel.get("auto_failures") or {}
     server_running = mcp_mutex.server_mutex_exists(strict=True)
     relocated = server_running and self_relocate_active(binary)
+    # Пробу записи в каталог установки — только в режиме auto: в notify/off `decide` до
+    # неё не доходит, а лишний файл в Program Files каждые 2 ч ни к чему.
+    mode = _mode_of(settings)
     policy = decide(
-        update_mode=_mode_of(settings),
+        update_mode=mode,
         available=available,
         version=version,
         bad_versions=rel.get("bad_versions") or (),
         rollout=rollout_for(rel, version),
         ring=str(getattr(settings, "update_ring", "") or "stable"),
         now=moment,
-        install_writable=install_dir_writable(binary),
+        install_writable=(install_dir_writable(binary)
+                          if str(mode or "").strip().lower() == "auto" else True),
         pending_restart=pending_record(state) is not None,
         channel_enabled=bool(getattr(settings, "enabled", True)),
         install_failures=int(failures.get(version) or 0) if isinstance(failures, dict) else 0,

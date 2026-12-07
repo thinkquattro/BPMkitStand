@@ -34,6 +34,7 @@ from typing import Callable, Optional
 from xml.sax.saxutils import escape
 
 from standkit.platform import run_console_tree
+from standkit.tempfiles import create_exclusive
 from standkit_hub.config import HubConfig
 from standkit_hub.remote_mode import (
     RemoteModeController,
@@ -210,7 +211,9 @@ class LogonTaskController:
         xml = build_task_xml(expected[0], expected[1], user)
         base = self._xml_dir or Path(tempfile.gettempdir())
         base.mkdir(parents=True, exist_ok=True)
-        fd, name = tempfile.mkstemp(prefix="bpmkit-logon-", suffix=".xml", dir=str(base))
+        # Не tempfile.mkstemp: каталог без права записи на Windows дал бы повтор до
+        # os.TMP_MAX вместо ошибки — см. standkit.tempfiles.
+        fd, name = create_exclusive(base, prefix="bpmkit-logon-", suffix=".xml")
         os.close(fd)
         path = Path(name)
         try:
