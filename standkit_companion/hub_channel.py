@@ -437,6 +437,22 @@ def prune_stale_staged_hub(state) -> bool:
     return True
 
 
+def prune_stale_self_update_launched(state) -> bool:
+    """Снять запись `hub.self_update_launched`, если её целевая версия не новее
+    запущенной: обновление уже состоялось (помощником, установщиком или вручную).
+    Запись живёт в состоянии на диске и переживает перезапуск — по ней окно держало
+    «Диспетчер обновляется…» вечно (клиент 08.12.2026, 0.12.38 «последняя»).
+    Версия записи неизвестна — запись не трогается. Возвращает `True`, если снята."""
+    if not _staged_not_newer(state.hub.get("self_update_launched")):
+        return False
+    state.hub["self_update_launched"] = None
+    try:
+        state.save()
+    except OSError:
+        pass
+    return True
+
+
 def staged_hub_info(state) -> Optional[dict]:
     """Подготовленный диспетчер (без сайдкара), или `None`, если записи нет,
     её версия не новее запущенной, либо файл с диска исчез — симметрично
@@ -459,6 +475,7 @@ def hub_status(state) -> dict:
     ставить нечего, вместо того чтобы решать это на глаз по наличию `staged`.
     """
     prune_stale_staged_hub(state)
+    prune_stale_self_update_launched(state)
     staged = staged_hub_info(state)
     known_latest = state.hub.get("known_latest")
     update_available = bool(staged) or (

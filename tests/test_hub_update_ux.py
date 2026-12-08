@@ -272,3 +272,68 @@ def test_apply_self_update_refuses_staged_not_newer(tmp_path, monkeypatch):
         hub_channel.apply_self_update(state, FakeCtx(workdir=str(tmp_path)))
 
     assert exc.value.kind == "nothing_staged"
+
+
+# ======================================================================================
+# Клиент 08.12.2026 (1.5.107 → 1.5.123 установщиком): одна «Установить» в строке MCP,
+# после установки — без вечного «Диспетчер обновляется…» и без устаревших строк.
+# ======================================================================================
+def test_status_after_installer_install_tells_truth(tmp_path, monkeypatch):
+    state = CompanionState(tmp_path / "companion-state.json")
+    # канал успел скачать 1.5.123 для тихой подмены, а поставил её установщик
+    state.releases["staged"] = {"version": "1.5.123", "path": str(tmp_path / "x.exe")}
+    state.releases["known_latest"] = "1.5.123"
+    state.releases["running_version"] = "1.5.107"
+    rel = state.summary(disk_version="1.5.123")["releases"]
+    assert rel["current_version"] == "1.5.123"
+    assert rel["staged_version"] is None and rel["update_available"] is False
+    # MCP-процесс прежний — просим перезапуск, а не «установить» ещё раз
+    assert rel["restart_required"] is True
+
+    # запись о запуске помощника самообновления на версию <= запущенной снимается
+    monkeypatch.setattr(hub_channel, "_standkit_version", "0.12.38")
+    state.hub["self_update_launched"] = {"pid": 7, "version": "0.12.33"}
+    assert hub_channel.hub_status(state)["self_update_launched"] is None
+    state.hub["self_update_launched"] = {"pid": 7, "version": "0.12.39"}
+    assert hub_channel.hub_status(state)["self_update_launched"]["pid"] == 7
+
+
+NODE_BIN = __import__("shutil").which("node")
+
+
+@pytest.mark.skipif(NODE_BIN is None, reason="node недоступен в этой среде")
+def test_updates_window_one_install_button_and_no_stale_lines_via_node(tmp_path):
+    import subprocess
+    js = _read_js()
+    names = ("releasesBlock", "installerBlock", "parseVersion", "compareVersions",
+             "isNewerVersion", "pendingInstaller", "formatMegabytes", "mcpUpdateView",
+             "hubSelfUpdateWaiting", "describeAutoEvent", "describeAutoDecision")
+    both = {"state": {"releases": {"known_latest": "1.5.123", "staged_version": "1.5.123",
+                                   "current_version": "1.5.107", "update_available": True}},
+            "actions": {"apply_update": True, "apply_installer": True},
+            "installer": {"staged": {"version": "1.5.123"}}}
+    script = "\n".join([*(_extract_function(js, n) for n in names),
+        "const AUTO_REASON_TEXT = {ring: (v) => 'ring ' + v};",
+        f"const both = {json.dumps(both)};",
+        "const noInst = JSON.parse(JSON.stringify(both)); noInst.installer = {};",
+        "console.log(JSON.stringify({",
+        "  installBoth: mcpUpdateView(both).install,",
+        "  installNoInstaller: mcpUpdateView(noInst).install,",
+        "  waitSame: hubSelfUpdateWaiting({self_update_launched: {pid: 1, version: '0.12.38'}}, '0.12.38', false),",
+        "  waitNewer: hubSelfUpdateWaiting({self_update_launched: {pid: 1, version: '0.12.39'}}, '0.12.38', false),",
+        "  decisionStale: describeAutoDecision({reason: 'ring', version: '1.5.123'}, '1.5.123'),",
+        "  decisionNew: describeAutoDecision({reason: 'ring', version: '1.5.124'}, '1.5.123'),",
+        "  eventStale: describeAutoEvent({kind: 'applied', from: '1.5.52', to: '1.5.91'}, '1.5.123'),",
+        "}));"])
+    path = tmp_path / "one_install.js"
+    path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([NODE_BIN, str(path)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    r = json.loads(proc.stdout)
+    # при готовом установщике тихая подмена не показывается — одна кнопка
+    assert r["installBoth"] is False and r["installNoInstaller"] is True
+    assert r["waitSame"] is False and r["waitNewer"] is True
+    assert r["decisionStale"] == "" and r["decisionNew"] == "ring 1.5.124"
+    assert r["eventStale"].startswith("Последняя автоматическая установка: версия 1.5.91")
+    assert "сейчас установлена 1.5.123" in r["eventStale"]
