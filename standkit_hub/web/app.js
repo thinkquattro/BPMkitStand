@@ -3399,11 +3399,16 @@
   }
 
   /** Последнее событие автоматики одной строкой (или пусто). */
-  function describeAutoEvent(event) {
+  function describeAutoEvent(event, current) {
     if (!event || !event.kind) return "";
     const when = event.at ? ` ${describeMoment(event.at)}` : "";
     const from = event.from || "прежней";
     const to = event.to || "новой";
+    // событие про версию старше установленной (поставили установщиком/кнопкой) — это
+    // история, а не текущее состояние: так и подписываем.
+    if (event.to && current && isNewerVersion(current, event.to)) {
+      return `Последняя автоматическая установка: версия ${to} (была ${from})${when}; сейчас установлена ${current}`;
+    }
     if (event.kind === "applied") return `Автоматически установлена версия ${to} (была ${from})${when}`;
     if (event.kind === "rolled_back") return `Версия ${from} не запустилась и откачена до ${to}${when}`;
     if (event.kind === "install_failed") return `Автоматическая установка версии ${to} не удалась${when}`;
@@ -3437,9 +3442,11 @@
     artifact_version_mismatch: (v) => `Скачанный файл не совпал с версией ${v} — автоматическая установка пропущена`,
   };
 
-  function describeAutoDecision(decision) {
+  function describeAutoDecision(decision, current) {
     if (!decision || !decision.reason) return "";
     if (decision.decision === "applied" || decision.decision === "rolled_back") return "";
+    // решение про версию, которая уже установлена (или старше), — устарело.
+    if (decision.version && current && !isNewerVersion(decision.version, current)) return "";
     const text = AUTO_REASON_TEXT[decision.reason];
     return text ? text(decision.version || "обновления") : "";
   }
@@ -3468,13 +3475,13 @@
     }
     const eventEl = byId("upd-auto-event");
     if (eventEl) {
-      const text = describeAutoEvent(rel.last_auto_event);
+      const text = describeAutoEvent(rel.last_auto_event, rel.current_version);
       eventEl.hidden = !text;
       eventEl.textContent = text;
     }
     const reasonEl = byId("upd-auto-reason");
     if (reasonEl) {
-      let text = mode === "auto" ? describeAutoDecision(rel.last_auto_decision) : "";
+      let text = mode === "auto" ? describeAutoDecision(rel.last_auto_decision, rel.current_version) : "";
       if (status && status.settings_problem) text = AUTO_REASON_TEXT.settings_unreadable();
       reasonEl.hidden = !text;
       reasonEl.textContent = text;
@@ -3742,7 +3749,7 @@
       // этот блок только ПРЯЧЕТ кнопку при готовом установщике; показывает её
       // renderMcpRow (по update_available). Раньше здесь же было «иначе показать» —
       // и «Установить» висела без всякого обновления.
-      if (staged && ((status && status.actions) || {}).apply_update !== true) replaceBtn.hidden = true;
+      if (staged) replaceBtn.hidden = true;
     }
     const stageBtn = byId("upd-installer-stage-btn");
     if (stageBtn) stageBtn.hidden = !(installerRequired && !staged);
@@ -4327,7 +4334,10 @@
     const staged = rel.staged_version || "";
     const latest = rel.known_latest || "";
     const view = {
-      install: hasNew && !installerRequired && actions.apply_update === true,
+      // при готовом установщике (он обновляет всё сразу) кнопка тихой подмены не
+      // показывается: в строке одна «Установить» — установщиком (клиент 08.12.2026).
+      install: hasNew && !installerRequired && actions.apply_update === true &&
+        !pendingInstaller(status),
       stage: hasNew && !installerRequired && !staged,
       stageLabel: "Скачать",
       stageState: "",
@@ -4694,6 +4704,17 @@
   // renderHubRow не хранил строки в двух местах (и чтобы тесты цеплялись за
   // константу, а не за байты HTML). Объявлены ВНУТРИ renderHubRow: тесты
   // вырезают тело функции и исполняют его без внешнего контекста.
+  /** «Диспетчер обновляется…» — только пока помощник запущен, исход не отказ и его
+   * целевая версия НОВЕЕ запущенной. Запись о запуске переживает перезапуск (состояние
+   * канала на диске): после установки установщиком или ручного перезапуска новой
+   * версией оверлей висел вечно (клиент 08.12.2026, 0.12.38 «последняя»). */
+  function hubSelfUpdateWaiting(hub, current, failed) {
+    const launched = (hub && hub.self_update_launched) || null;
+    if (failed || !launched || !launched.pid) return false;
+    if (launched.version && current && !isNewerVersion(launched.version, current)) return false;
+    return true;
+  }
+
   function renderHubRow(status) {
     const HUB_TWO_STEP_HINT = "Два шага: нажмите «Скачать», затем «Установить».";
     const HUB_INSTALLER_DEFAULT_NOTE = "Обновление — установщиком BPMkit";
@@ -4780,8 +4801,7 @@
     const selfUpdateFailed = !!(outcome && outcome.rc !== 0);
     const waitNote = byId("upd-hub-wait-note");
     if (waitNote) {
-      waitNote.hidden = selfUpdateFailed ||
-        !(hub.self_update_launched && hub.self_update_launched.pid);
+      waitNote.hidden = !hubSelfUpdateWaiting(hub, current, selfUpdateFailed);
     }
     const failNote = byId("upd-hub-selfupdate-fail");
     if (failNote) {

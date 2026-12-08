@@ -516,6 +516,16 @@ class CompanionState:
             current_version_source = "running"
         rel_known_latest = rel.get("known_latest")
         rel_staged_version = staged.get("version")
+        if (rel_staged_version and current_version
+                and compare_versions(rel_staged_version, current_version) <= 0):
+            # подготовленная каналом версия уже стоит (её поставил установщик): это не
+            # «доступна», и «Установить» её снова не предлагает (клиент 08.12.2026).
+            rel_staged_version = None
+        # установлена версия новее работающей (установщик поменял файлы, процесс MCP
+        # прежний) — та же плашка «перезапустите Claude Desktop», что после подмены каналом.
+        restart_required = bool(rel.get("restart_required")) or bool(
+            running_version and current_version and current_version_source != "running"
+            and compare_versions(current_version, running_version) > 0)
         #: подготовленная версия ИЛИ известная более новая, чем
         # действующая (маркер/приближение выше) — сравнивать строкой нельзя
         # ("0.9.0" > "0.10.0" как строки), только посегментно.
@@ -555,13 +565,13 @@ class CompanionState:
                 "status": rel.get("last_status"),
                 "detail": rel.get("last_detail"),
                 "known_latest": rel_known_latest,
-                "staged_version": staged.get("version"),
+                "staged_version": rel_staged_version,
                 "staged_signed": staged.get("signed"),
                 #: с фолбэком на `running_version`, когда маркер
                 # канала пуст — см. вычисление `current_version` выше.
                 "current_version": current_version,
                 "current_version_source": current_version_source,
-                "restart_required": bool(rel.get("restart_required")),
+                "restart_required": restart_required,
                 "rollback_available": bool(rel.get("history")),
                 "resume_bytes": (rel.get("partial") or {}).get("bytes"),
                 # полный размер недокачанного файла — окно «Обновления»
