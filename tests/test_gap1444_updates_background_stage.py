@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Окно «Обновления»: проверка не держит кнопки, скачивание идёт в фоне и обязано
-завершаться (GAP-1263, GAP-1264, GAP-1444).
+завершаться.
 
 * «Проверить обновления» возвращает итог проверки сразу, подготовка найденной версии уходит
   в фоновый поток, ход виден в `status()["staging"]`, повторное «Скачать» не стартует второе;
@@ -50,7 +50,7 @@ class _Gate:
 class TestBackgroundStage:
     def test_check_update_returns_before_download_and_status_shows_progress(
             self, tmp_path, monkeypatch):
-        """GAP-1263/1444: проверка не ждёт скачивания; «Скачать» не стартует второе."""
+        """проверка не ждёт скачивания; «Скачать» не стартует второе."""
         log: list = []
         gate = _Gate(log)
         patch_cycles(monkeypatch, log,
@@ -96,7 +96,7 @@ class TestBackgroundStage:
 class TestDownloadCeiling:
     def test_download_without_network_fails_with_reason_within_budget(
             self, tmp_path, monkeypatch):
-        """GAP-1264: оборванный поток и мёртвая сеть не держат «Скачиваем…» дольше бюджета."""
+        """оборванный поток и мёртвая сеть не держат «Скачиваем…» дольше бюджета."""
         clock = {"now": 0.0}
         monkeypatch.setattr(backend_module, "_monotonic", lambda: clock["now"])
         monkeypatch.setattr(backend_module, "_sleep",

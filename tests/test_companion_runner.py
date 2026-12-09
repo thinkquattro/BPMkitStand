@@ -1275,7 +1275,7 @@ def test_check_update_stages_available_release(tmp_path, monkeypatch):
     r = make_runner(tmp_path, settings_all_on())
 
     result = r.run_action("check_update")
-    # GAP-1444: подготовка идёт в фоне, а не внутри запроса проверки.
+    # подготовка идёт в фоне, а не внутри запроса проверки.
     assert result["staging"]["running"] is True
     done = r.wait_background_stage(10.0)
 
