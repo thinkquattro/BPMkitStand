@@ -1275,11 +1275,14 @@ def test_check_update_stages_available_release(tmp_path, monkeypatch):
     r = make_runner(tmp_path, settings_all_on())
 
     result = r.run_action("check_update")
+    # GAP-1444: подготовка идёт в фоне, а не внутри запроса проверки.
+    assert result["staging"]["running"] is True
+    done = r.wait_background_stage(10.0)
 
     assert log == ["releases", "stage"], "подготовка обязана идти сразу за проверкой"
     assert stubs["releases_stage"].calls == 1
     assert result["available"] is True
-    assert result["staged"] is not None
+    assert done["running"] is False and done["error"] is None
 
 
 def test_check_update_does_not_stage_when_nothing_new(tmp_path, monkeypatch):

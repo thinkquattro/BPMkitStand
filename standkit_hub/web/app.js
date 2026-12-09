@@ -4995,6 +4995,7 @@
     updateCompanionActions(status);
     maybeNotifyUpdates(status);
     if (updatesDialogIsOpen()) applyUpdatesEditionView();
+    renderStagingProgress(status);
 
     const rel = releasesBlock(status);
     byId("updates-checked-at").textContent = rel.last_check_at
@@ -5098,6 +5099,42 @@
     }
   }
 
+  // Фоновое скачивание найденной версии: проверка отвечает сразу, а канал качает в потоке
+  // и отдаёт ход в `status.staging`. Строка статуса показывает ход, кнопки не блокируются.
+  const STAGING_POLL_MS = 3000;
+  let stagingPollTimer = null;
+  let stagingSeenRunning = false;
+
+  function stagingErrorText(error) {
+    if (!error || typeof error !== "object") return "";
+    return String(error.message || error.title || error.detail || error.kind || "").trim();
+  }
+
+  function renderStagingProgress(status) {
+    const staging = status && status.staging;
+    const line = byId("updates-check-status");
+    if (!staging || !line) return;
+    const version = String(staging.version || "").trim();
+    const label = version ? `версию ${version}` : "обновление";
+    if (staging.running) {
+      stagingSeenRunning = true;
+      if (!companionBusy) line.textContent = `Доступна ${label} — скачиваем…`;
+      if (!stagingPollTimer) {
+        stagingPollTimer = setTimeout(() => {
+          stagingPollTimer = null;
+          refreshCompanionStatus({ quiet: true });
+        }, STAGING_POLL_MS);
+      }
+      return;
+    }
+    if (!stagingSeenRunning || companionBusy) return;
+    stagingSeenRunning = false;
+    const reason = stagingErrorText(staging.error);
+    line.textContent = reason
+      ? `Не удалось скачать ${label}: ${reason}`
+      : `Версия ${version || "обновления"} скачана и проверена`;
+  }
+
   /** Итог «Проверить обновления» одной фразой: версия найдена / актуально. */
   function checkUpdateOutcomeText(data) {
     const res = data && typeof data === "object" ? (data.result || data) : {};
@@ -5127,6 +5164,8 @@
       const data = await apiSend("POST", path, {});
       if (action === "stage_installer" && data && ((data.result || data).reason === "up_to_date")) {
         toast("Установлена актуальная версия — скачивать нечего");
+      } else if (data && ((data.result || data).reason === "staging_in_progress")) {
+        toast("Скачивание уже идёт — дождитесь завершения");
       } else {
         toast(COMPANION_ACTION_DONE[action] || "Готово");
       }

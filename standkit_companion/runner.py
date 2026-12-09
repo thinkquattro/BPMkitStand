@@ -97,6 +97,16 @@ __all__ = [
     "auto_blocked_versions",
 ]
 
+#: Фоновая подготовка найденной версии (GAP-1263/1444): «Проверить обновления» только
+#: проверяет, скачивание уходит в поток. Запись живёт на модуле, а не на раннере: хаб бывает
+#: и с планировщиком, и с одноразовым раннером, а окно спрашивает статус у любого из них.
+#: Ключ — путь файла состояния.
+_BG_STAGE: dict = {}
+_BG_STAGE_GUARD = threading.Lock()
+
+#: Действия, которые не стартуют второй раз, пока фоновая подготовка идёт.
+_STAGING_ACTIONS = ("check_update", "stage_update", "stage_installer")
+
 #: Имена циклов. Совпадают с именами секций состояния (`state.py`) и полей настроек
 #: (`CompanionSettings`) — это не совпадение, а контракт: `getattr(settings, cycle)` и
 #: `state.mark(cycle, ...)` работают по одному и тому же имени, без таблиц перевода.
@@ -841,6 +851,67 @@ class CompanionRunner:
                 pass
             return {"error": str(exc)}
 
+    # -- фоновая подготовка найденной версии (GAP-1263, GAP-1444) -------------------------
+    def background_stage(self) -> Optional[dict]:
+        """Снимок фоновой подготовки либо `None`, если её не было с запуска процесса.
+
+        Ключи: `running`, `kind` (`release`/`installer`), `version`, `started_at`,
+        `finished_at`, `error` (типизированная ошибка канала или `None`). Замка прогонов
+        не берёт: статус обязан отвечать мгновенно, пока идёт скачивание."""
+        with _BG_STAGE_GUARD:
+            info = _BG_STAGE.get(str(self.state_path))
+            return dict(info) if info else None
+
+    def wait_background_stage(self, timeout: float = 30.0) -> Optional[dict]:
+        """Дождаться конца фоновой подготовки (CLI и тесты; окно не ждёт)."""
+        thread = getattr(self, "_bg_stage_thread", None)
+        if thread is not None:
+            thread.join(timeout)
+        return self.background_stage()
+
+    def _start_background_stage(self, session, check: dict) -> dict:
+        wanted = str(check.get("latest") or check.get("target") or "")
+        kind = "installer" if check.get("requires_installer") else "release"
+        key = str(self.state_path)
+        with _BG_STAGE_GUARD:
+            current = _BG_STAGE.get(key)
+            if current and current.get("running"):
+                return dict(current)
+            info = {"running": True, "kind": kind, "version": wanted,
+                    "started_at": self._wallclock(), "finished_at": None, "error": None}
+            _BG_STAGE[key] = info
+        thread = threading.Thread(target=self._background_stage_job,
+                                  args=(session, check, info, kind),
+                                  name="companion-bg-stage", daemon=True)
+        self._bg_stage_thread = thread
+        thread.start()
+        return dict(info)
+
+    def _background_stage_job(self, session, check: dict, info: dict, kind: str) -> None:
+        error = None
+        try:
+            # Замок прогонов: тот же порядок, что у прежней подготовки внутри запроса, —
+            # состояние на диске одно. Ждёт, пока `run_action("check_update")` вернёт ответ.
+            with self._run_lock:
+                self._sync_auto_state()
+                if kind == "installer":
+                    outcome = self._stage_installer_quietly(session, check)
+                    if isinstance(outcome, dict) and outcome.get("error"):
+                        error = outcome["error"]
+                else:
+                    releases.stage(session.client, self._state, session.ctx,
+                                   check.get("target") or "latest")
+        except CompanionError as exc:
+            error = exc.to_dict()
+        except Exception as exc:  # noqa: BLE001 - фоновый поток не имеет права умереть молча
+            error = {"kind": "unknown", "detail": f"{type(exc).__name__}: {exc}"}
+        finally:
+            with _BG_STAGE_GUARD:
+                info["error"] = error
+                info["finished_at"] = self._wallclock()
+                info["running"] = False
+            self._save_state()
+
     def _stage_installer_quietly(self, session, check: dict) -> Optional[dict]:
         """Попутная подготовка установщика без права уронить проверку.
 
@@ -1178,6 +1249,12 @@ class CompanionRunner:
         """
         if action not in ACTIONS:
             raise ValueError(f"неизвестное действие канала: {action!r}")
+        if action in _STAGING_ACTIONS:
+            # Скачивание уже идёт в фоне: не ждём замок прогонов (он занят самим
+            # скачиванием) и не запускаем второе — окно получает ответ сразу и показывает ход.
+            running = self.background_stage()
+            if running and running.get("running"):
+                return {"reason": "staging_in_progress", "staging": running}
         settings = self.settings()
         with self._run_lock:
             # Общие ключи состояния — с диска: действие человека (откат, установка) должно
@@ -1275,19 +1352,21 @@ class CompanionRunner:
                 # обязан дойти до человека, а не потеряться за отказом попутного стейджа.
                 # Явное `stage_update`/`apply_update` эту же версию по-прежнему отклонит
                 # typed-ошибкой — см. `releases.stage`/`releases.apply_staged`.
+                #
+                # GAP-1263/1444: подготовка найденной версии (релиз или установщик, до
+                # сотен МБ) идёт в ФОНОВОМ потоке, а не внутри этого запроса. Запрос
+                # возвращает итог проверки сразу; ход и исход скачивания — в `staging`
+                # результата и в `status()["staging"]`, окно показывает их и не держит
+                # кнопки. Версия, которую ставит установщик, готовит ЕГО (кнопка
+                # «Установить обновление» становится доступна без второго нажатия).
                 check = releases.check(session.client, self._state, session.ctx)
-                staged = None
-                installer = None
-                if check.get("available") and not check.get("requires_installer"):
-                    staged = releases.stage(session.client, self._state, session.ctx,
-                                            check.get("target") or "latest")
-                if check.get("available") and check.get("requires_installer"):
-                    # версию ставит установщик — готовим ЕГО, чтобы кнопка
-                    # «Установить обновление» стала доступна одним нажатием проверки.
-                    installer = self._stage_installer_quietly(session, check)
+                staging = None
+                if check.get("available"):
+                    staging = self._start_background_stage(session, check)
                 result = dict(check)
-                result["staged"] = staged
-                result["installer"] = installer
+                result["staged"] = None
+                result["installer"] = None
+                result["staging"] = staging
                 result["cookbook"] = self._sync_cookbook(session)
                 result["hub"] = self._check_hub_quietly(session)
                 # «Проверить» в окне «Обновления» заодно сверяет индекс паттернов с
@@ -1404,6 +1483,8 @@ class CompanionRunner:
             "hub": self._hub_status(),
             "skills": self._skills_status(),
             "install": self._install_summary(),
+            # фоновое скачивание найденной версии: `running`, `kind`, `version`, `error`.
+            "staging": self.background_stage(),
             # Сбой вне отдельного цикла (нечитаемый конфиг, отказ диска). Ключ есть всегда
             # и пуст в норме: единственный способ узнать о таком отказе снаружи — статус,
             # потому что фоновый поток не имеет права упасть с ним наружу.

@@ -91,13 +91,20 @@ _MAX_REDIRECTS = 3
 # прежний `read operation timed out` отдавал человеку 502 посреди работающей загрузки.
 # Поэтому для файла простой ждём дольше, а оборванный на простое поток переоткрываем с
 # `Range` от того, что уже лежит на диске.
-DOWNLOAD_IDLE_TIMEOUT_S = 90.0
+DOWNLOAD_IDLE_TIMEOUT_S = 60.0
 # Сколько ПОДРЯД переподключений без единого нового байта терпим. Любая попытка, принёсшая
 # данные, счётчик обнуляет: пока файл растёт, загрузка жива, как бы долго она ни шла.
 DOWNLOAD_STALL_RETRIES = 4
 # Пауза перед переподключением (подставляется тестами через `_sleep`).
 DOWNLOAD_RETRY_PAUSE_S = 2.0
+# Общий потолок «пустого» времени (GAP-1264/1444): сколько секунд подряд скачивание может не
+# получать ни одного нового байта, считая ожидание ответа и паузы между переподключениями.
+# Без него 5 попыток по 90 с давали 7+ минут «Скачиваем…» при пропавшей сети; теперь отказ с
+# причиной приходит не позже этого срока (плюс погрешность одного системного вызова). Любой
+# новый байт отсчёт обнуляет, поэтому долгая, но живая загрузка не обрывается.
+DOWNLOAD_DRY_BUDGET_S = 60.0
 _sleep = time.sleep
+_monotonic = time.monotonic
 
 
 def _clip(text: str, limit: int = _DETAIL_LIMIT) -> str:
@@ -528,11 +535,16 @@ class BackendClient:
         total_written = 0
         reconnects = 0
         dry_attempts = 0
+        dry_since = _monotonic()
         while True:
+            remaining = DOWNLOAD_DRY_BUDGET_S - (_monotonic() - dry_since)
+            first_attempt = reconnects == 0
             try:
                 result = self._download_once(
                     path, dest, authorized=authorized, resume_from=offset, etag=etag,
-                    expected_size=expected_size, chunk_size=chunk_size, max_bytes=max_bytes)
+                    expected_size=expected_size, chunk_size=chunk_size, max_bytes=max_bytes,
+                    idle_timeout=(None if first_attempt else
+                                  min(DOWNLOAD_IDLE_TIMEOUT_S, max(1.0, remaining))))
             except ChannelError as exc:
                 interrupted = isinstance(exc, _StreamInterrupted)
                 reconnect_failed = (exc.kind == "offline" and not interrupted
@@ -542,7 +554,10 @@ class BackendClient:
                 gained = exc.written if interrupted else 0
                 total_written += gained
                 dry_attempts = 0 if gained > 0 else dry_attempts + 1
-                if dry_attempts > DOWNLOAD_STALL_RETRIES:
+                if gained > 0:
+                    dry_since = _monotonic()
+                if (dry_attempts > DOWNLOAD_STALL_RETRIES
+                        or _monotonic() - dry_since >= DOWNLOAD_DRY_BUDGET_S):
                     raise
                 reconnects += 1
                 _sleep(DOWNLOAD_RETRY_PAUSE_S)
@@ -562,8 +577,12 @@ class BackendClient:
                  resume_from: int = 0, etag: Optional[str] = None,
                  expected_size: Optional[int] = None,
                  chunk_size: int = 1024 * 1024,
-                 max_bytes: Optional[int] = None) -> dict:
+                 max_bytes: Optional[int] = None,
+                 idle_timeout: Optional[float] = None) -> dict:
         """Скачать файл в `dest` потоком, при необходимости — с докачкой.
+
+        `idle_timeout` — потолок простоя сокета для этой попытки (по умолчанию
+        `DOWNLOAD_IDLE_TIMEOUT_S`); `download` сужает его до остатка общего бюджета.
 
         `max_bytes` — потолок артефакта, fail-closed. `None` (по
         умолчанию) — потолка нет, прежнее поведение. Когда он задан, проверок
@@ -601,7 +620,8 @@ class BackendClient:
                                   etag=etag, range_start=resume_from or None,
                                   extra_headers=None)
         try:
-            resp = self._open(req, DOWNLOAD_IDLE_TIMEOUT_S)
+            resp = self._open(req, DOWNLOAD_IDLE_TIMEOUT_S if idle_timeout is None
+                              else idle_timeout)
         except ChannelError as exc:
             if exc.http_status == 416:
                 _unlink_quietly(dest)
