@@ -371,6 +371,8 @@ def test_render_hub_row_and_actions_reflect_self_update_outcome():
     actions = _extract_function(js, "updateCompanionActions")
     assert "hubSelfUpdateFailed" in actions
     assert 'action === "apply_hub" && hubSelfUpdateFailed' in actions
+    assert 'hubPhase !== ""' in actions
+    assert "selfUpdateLost" in hub
 
 
 def _stage_hub_record(state, tmp_path, version):
@@ -442,7 +444,8 @@ def test_updates_window_one_install_button_and_no_stale_lines_via_node(tmp_path)
     js = _read_js()
     names = ("releasesBlock", "installerBlock", "parseVersion", "compareVersions",
              "isNewerVersion", "pendingInstaller", "formatMegabytes", "mcpUpdateView",
-             "hubSelfUpdateWaiting", "describeAutoEvent", "describeAutoDecision")
+             "hubSelfUpdateWaiting", "hubSelfUpdatePhase", "pendingHubInstaller",
+             "repairHubByInstaller", "describeAutoEvent", "describeAutoDecision")
     both = {"state": {"releases": {"known_latest": "1.5.123", "staged_version": "1.5.123",
                                    "current_version": "1.5.107", "update_available": True}},
             "actions": {"apply_update": True, "apply_installer": True},
@@ -450,16 +453,31 @@ def test_updates_window_one_install_button_and_no_stale_lines_via_node(tmp_path)
     script = "\n".join([*(_extract_function(js, n) for n in names),
         "const AUTO_REASON_TEXT = {ring: (v) => 'ring ' + v};",
         f"const both = {json.dumps(both)};",
+        "const launch = (ageSec, outcome) => ({self_update_outcome: outcome || null, self_update_launched:",
+        "  {pid: 1, version: '0.12.39', launched_at: isNaN(ageSec) ? '' : new Date(Date.now() - ageSec * 1000).toISOString()}});",
         "const noInst = JSON.parse(JSON.stringify(both)); noInst.installer = {};",
-        "console.log(JSON.stringify({",
+        # «Обновить установщиком» при актуальной версии MCP: скачать и сразу предложить установку
+        "let lastCompanionStatus = null, calls = []; const errorEl = {textContent: ''};",
+        "const byId = () => errorEl;",
+        "const card = (staged) => ({state: {releases: {current_version: '1.5.125'}}, installer: {staged}});",
+        "let published = null;",
+        "const runCompanionAction = async (a) => { calls.push(a); lastCompanionStatus = card(published); };",
+        "const installUpdateFlow = async () => { calls.push('install'); };",
+        "const repair = async (p) => { published = p; calls = []; errorEl.textContent = '';",
+        "  lastCompanionStatus = card(null); await repairHubByInstaller({}); return [calls, errorEl.textContent]; };",
+        "(async () => console.log(JSON.stringify({",
+        "  repairSame: await repair({version: '1.5.125', for_hub: true}),",
+        "  repairNone: await repair(null),",
         "  installBoth: mcpUpdateView(both).install,",
         "  installNoInstaller: mcpUpdateView(noInst).install,",
         "  waitSame: hubSelfUpdateWaiting({self_update_launched: {pid: 1, version: '0.12.38'}}, '0.12.38', false),",
-        "  waitNewer: hubSelfUpdateWaiting({self_update_launched: {pid: 1, version: '0.12.39'}}, '0.12.38', false),",
+        "  waitNewer: hubSelfUpdateWaiting(launch(60), '0.12.38', false),",
+        "  phases: [launch(60), launch(301), launch(NaN), launch(301, {rc: 0})].map((h) => hubSelfUpdatePhase(h, '0.12.38', false)),",
+        "  phaseFailed: hubSelfUpdatePhase(launch(301), '0.12.38', true),",
         "  decisionStale: describeAutoDecision({reason: 'ring', version: '1.5.123'}, '1.5.123'),",
         "  decisionNew: describeAutoDecision({reason: 'ring', version: '1.5.124'}, '1.5.123'),",
         "  eventStale: describeAutoEvent({kind: 'applied', from: '1.5.52', to: '1.5.91'}, '1.5.123'),",
-        "}));"])
+        "})))();"])
     path = tmp_path / "one_install.js"
     path.write_text(script, encoding="utf-8")
     proc = subprocess.run([NODE_BIN, str(path)], capture_output=True, text=True,
@@ -469,6 +487,10 @@ def test_updates_window_one_install_button_and_no_stale_lines_via_node(tmp_path)
     # при готовом установщике тихая подмена не показывается — одна кнопка
     assert r["installBoth"] is False and r["installNoInstaller"] is True
     assert r["waitSame"] is False and r["waitNewer"] is True
+    assert r["repairSame"] == [["stage_installer", "install"], ""]
+    assert r["repairNone"][0] == ["stage_installer"] and "у издателя" in r["repairNone"][1]
+    # помощник пропал без исхода: ожидание кончается, а не висит вечно
+    assert r["phases"] == ["waiting", "lost", "lost", "lost"] and r["phaseFailed"] == ""
     assert r["decisionStale"] == "" and r["decisionNew"] == "ring 1.5.124"
     assert r["eventStale"].startswith("Последняя автоматическая установка: версия 1.5.91")
     assert "сейчас установлена 1.5.123" in r["eventStale"]

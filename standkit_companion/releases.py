@@ -84,6 +84,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from standkit import __version__ as _standkit_version
 from standkit.registry import bpmkit_config_dir
 from standkit.platform import ProcessError, independent_child_env, is_alive, spawn_hidden
 
@@ -1707,6 +1708,16 @@ def check_installer(client, version: str = LATEST) -> dict:
     return meta
 
 
+def hub_repair_needed(state) -> bool:
+    """Самообновление диспетчера запускали, а работает версия старше целевой.
+
+    Тогда установщик ТОЙ ЖЕ версии MCP ставить есть зачем: диспетчер из его комплекта
+    новее работающего. После удачного обновления любым путём условие ложно."""
+    launched = state.hub.get("self_update_launched")
+    target = str((launched if isinstance(launched, dict) else {}).get("version") or "").strip()
+    return is_numeric_version(target) and compare_versions(target, _standkit_version) > 0
+
+
 def stage_installer(client, state, ctx, version: str = LATEST) -> dict:
     """Скачать установщик в стейджинг и полностью его проверить (сайдкар, `kind`,
     PE-заголовок). Дословный порядок шагов `stage()` выше (meta → signed → pubkey →
@@ -1747,12 +1758,21 @@ def stage_installer(client, state, ctx, version: str = LATEST) -> dict:
     # Канал «latest» может отстать от установленной поставки (опубликованная версия
     # старше): тогда готовить нечего — тем же сравнением, что у `check()`, иначе
     # кнопка «Установить» откатила бы установку. Явно названная версия не
-    # перехватывается: её просит вызывающий осознанно.
+    # перехватывается: её просит вызывающий осознанно. Исключение — та же версия, когда
+    # самообновление диспетчера не удалось (`hub_repair_needed`): иначе «Обновить
+    # установщиком» отвечала бы «скачивать нечего» как раз тому, кому она нужна.
+    for_hub = False
     if target == LATEST and is_numeric_version(meta_version):
         installed = _current_version(state, ctx)
-        if installed and compare_versions(meta_version, installed) <= 0:
-            return {"reason": "up_to_date", "staged": False, "version": meta_version,
-                    "current": installed, "filename": filename}
+        order = compare_versions(meta_version, installed) if installed else 1
+        if order <= 0:
+            bundled = _optional_meta_version(meta.get("standkit_version"))
+            for_hub = (order == 0 and hub_repair_needed(state)
+                       and not (bundled and is_numeric_version(bundled)
+                                and compare_versions(bundled, _standkit_version) <= 0))
+            if not for_hub:
+                return {"reason": "up_to_date", "staged": False, "version": meta_version,
+                        "current": installed, "filename": filename}
 
     pubkey_raw = signature.decode_pubkey(getattr(ctx, "artifact_pubkey", ""))
 
@@ -1879,6 +1899,8 @@ def stage_installer(client, state, ctx, version: str = LATEST) -> dict:
         # и UI честно говорит «диспетчер обновится из комплекта установщика», а не
         # выдумывает номер.
         "standkit_version": _optional_meta_version(meta.get("standkit_version")),
+        # установщик уже установленной версии MCP — только ради диспетчера из комплекта
+        "for_hub": for_hub,
         "sidecar": sidecar,
     }
     rel["installer_staged"] = record
@@ -1993,6 +2015,9 @@ def prune_stale_installer_staged(state, ctx) -> bool:
     if (not version or not installed or not is_numeric_version(version)
             or not is_numeric_version(installed)
             or compare_versions(version, installed) > 0):
+        return False
+    if (record.get("for_hub") and compare_versions(version, installed) == 0
+            and hub_repair_needed(state)):
         return False
     path = str(record.get("path") or "")
     if path:

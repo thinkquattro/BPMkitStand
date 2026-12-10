@@ -197,6 +197,28 @@ class TestStageInstallerNotOlder:
         assert client.file_calls == [], "тело установщика не скачивается"
         assert releases.installer_status(state)["staged"] is None
 
+    @pytest.mark.parametrize("published,bundled,staged", [
+        ("1.5.4", None, True), ("1.5.4", "0.12.40", True), ("1.5.4", "0.12.39", False),
+        ("1.4.46", "0.12.40", False)])
+    def test_same_version_is_staged_after_failed_hub_self_update(
+            self, tmp_path, monkeypatch, published, bundled, staged):
+        monkeypatch.setattr(releases, "_standkit_version", "0.12.39")
+        state, ctx = self._env(tmp_path, "1.5.4")
+        state.hub["self_update_launched"] = {"pid": 1, "version": "0.12.40"}
+        blob = _blob(published)
+        filename = f"bpmkit-setup-{published}.exe"
+        meta = dict(_installer_meta(published, blob, filename=filename), standkit_version=bundled)
+        client = FakeClient(meta, blob, sidecar=_installer_sidecar(filename, blob))
+        releases.stage_installer(client, state, ctx, version="latest")
+        card = releases.installer_status(state)["staged"]
+        assert (card is not None) is staged
+        if staged:
+            assert card["for_hub"] is True
+            # не снимается, пока диспетчер прежний, и снимается, когда он обновился
+            assert releases.prune_stale_installer_staged(state, ctx) is False
+            monkeypatch.setattr(releases, "_standkit_version", "0.12.40")
+            assert releases.prune_stale_installer_staged(state, ctx) is True
+
     def test_latest_newer_than_installed_is_staged(self, tmp_path):
         state, ctx = self._env(tmp_path, "1.5.4")
         blob = _blob("1.5.5")

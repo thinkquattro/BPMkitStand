@@ -3720,6 +3720,15 @@
     return staged;
   }
 
+  /** Установщик УЖЕ установленной версии MCP, скачанный ради диспетчера из комплекта
+   * (самообновление не удалось). В строке MCP не показывается: MCP обновлять незачем. */
+  function pendingHubInstaller(status) {
+    const staged = installerBlock(status).staged;
+    const current = releasesBlock(status).current_version || "";
+    return staged && staged.for_hub && staged.version &&
+      compareVersions(staged.version, current) === 0 ? staged : null;
+  }
+
   function installerPreviewText(status, staged) {
     const rel = releasesBlock(status);
     const mcpFrom = rel.current_version || "неизвестно";
@@ -4086,10 +4095,26 @@
     await refreshCompanionStatus({ quiet: true });
   }
 
+  /** «Обновить установщиком» после неудачного самообновления: скачать (если ещё нет) и
+   * сразу предложить установку — одной кнопкой, в любом виде окна. */
+  async function repairHubByInstaller(btn) {
+    const ready = () => pendingInstaller(lastCompanionStatus) || pendingHubInstaller(lastCompanionStatus);
+    if (!ready()) await runCompanionAction("stage_installer", btn);
+    if (ready()) {
+      await installUpdateFlow(btn);
+      return;
+    }
+    const errorEl = byId("updates-error");
+    if (errorEl && !errorEl.textContent) {
+      errorEl.textContent = "Установщика с более новым диспетчером в канале обновлений нет. " +
+        "Скачайте новую поставку у издателя BPMkit и запустите установку.";
+    }
+  }
+
   async function installUpdateFlow(btn) {
     if (companionBusy) return;
     const status = lastCompanionStatus;
-    const staged = pendingInstaller(status);
+    const staged = pendingInstaller(status) || pendingHubInstaller(status);
     const errorEl = byId("updates-error");
     errorEl.textContent = "";
     if (!staged) {
@@ -4782,10 +4807,19 @@
    * канала на диске): после установки установщиком или ручного перезапуска новой
    * версией оверлей висел вечно (клиент 08.12.2026, 0.12.38 «последняя»). */
   function hubSelfUpdateWaiting(hub, current, failed) {
+    return hubSelfUpdatePhase(hub, current, failed) === "waiting";
+  }
+
+  /** "" (обновления нет или оно состоялось) | "waiting" | "lost". Помощник мог упасть,
+   * не записав исхода, — тогда ждать его бессрочно нельзя: через 5 минут (ожидание
+   * выхода — 60 с, подмена — секунды) исход считается неизвестным. */
+  function hubSelfUpdatePhase(hub, current, failed) {
+    const LIMIT_MS = 300000;
     const launched = (hub && hub.self_update_launched) || null;
-    if (failed || !launched || !launched.pid) return false;
-    if (launched.version && current && !isNewerVersion(launched.version, current)) return false;
-    return true;
+    if (failed || !launched || !launched.pid) return "";
+    if (launched.version && current && !isNewerVersion(launched.version, current)) return "";
+    const age = Date.now() - new Date(launched.launched_at || "").getTime();
+    return age >= -LIMIT_MS && age <= LIMIT_MS ? "waiting" : "lost";
   }
 
   function renderHubRow(status) {
@@ -4874,22 +4908,30 @@
     // нет, окно показывает свободный вид, и внутри платных строк отказ не виден.
     const outcome = (hub && hub.self_update_outcome) || null;
     const selfUpdateFailed = !!(outcome && outcome.rc !== 0);
+    const selfUpdateLost = hubSelfUpdatePhase(hub, current, selfUpdateFailed) === "lost";
     const waitNote = byId("upd-hub-wait-note");
     if (waitNote) {
       waitNote.hidden = !hubSelfUpdateWaiting(hub, current, selfUpdateFailed);
     }
     const failNote = byId("upd-hub-selfupdate-fail");
     if (failNote) {
-      failNote.hidden = !selfUpdateFailed;
+      failNote.hidden = !(selfUpdateFailed || selfUpdateLost);
+      const failTitle = byId("upd-hub-selfupdate-fail-title");
+      if (failTitle) {
+        failTitle.textContent = selfUpdateLost
+          ? "Чем кончилось обновление диспетчера, неизвестно."
+          : "Обновление диспетчера не удалось.";
+      }
       const failText = byId("upd-hub-selfupdate-fail-text");
       if (failText) {
+        const logText = `Журнал: ${(hub.self_update_launched && hub.self_update_launched.log) || "—"}`;
         failText.textContent = selfUpdateFailed
-          ? `${outcome.reason || "неизвестная причина"}. Журнал: ${(hub.self_update_launched && hub.self_update_launched.log) || "—"}`
-          : "";
+          ? `${outcome.reason || "неизвестная причина"}. ${logText}`
+          : selfUpdateLost ? `Работает прежняя версия ${current}. ${logText}` : "";
       }
     }
     const installerBtn = byId("upd-hub-installer-btn");
-    if (installerBtn) installerBtn.hidden = !selfUpdateFailed;
+    if (installerBtn) installerBtn.hidden = !(selfUpdateFailed || selfUpdateLost);
     setDetail("upd-hub-detail", hub.status === "error" ? String(hub.detail || "") : "");
   }
 
@@ -5049,6 +5091,19 @@
     }
   }
 
+  let hubPhaseTimer = null;
+
+  /** Пока окно показывает «Диспетчер обновляется…», перечитывать статус: открытое окно
+   * само не опрашивается и строка пережила бы свой срок. */
+  function scheduleHubPhaseRefresh(status) {
+    clearTimeout(hubPhaseTimer);
+    const hub = hubBlock(status) || {};
+    const failed = !!(hub.self_update_outcome && hub.self_update_outcome.rc !== 0);
+    if (hubSelfUpdateWaiting(hub, hub.current || "", failed)) {
+      hubPhaseTimer = setTimeout(() => refreshCompanionStatus({ quiet: true }), 15000);
+    }
+  }
+
   function renderCompanionStatus(status) {
     lastCompanionStatus = status;
     companionAvailable = true;
@@ -5070,6 +5125,7 @@
     updateCompanionActions(status);
     maybeNotifyUpdates(status);
     if (updatesDialogIsOpen()) applyUpdatesEditionView();
+    scheduleHubPhaseRefresh(status);
 
     const rel = releasesBlock(status);
     byId("updates-checked-at").textContent = rel.last_check_at
@@ -5113,13 +5169,19 @@
     // удалось), пока человек не обновит установщиком или не поднимет права.
     const hubOutcome = (hubBlock(status) || {}).self_update_outcome;
     const hubSelfUpdateFailed = !!(hubOutcome && hubOutcome.rc !== 0);
+    const hubPhase = hubSelfUpdatePhase(hubBlock(status), (hubBlock(status) || {}).current || "",
+      hubSelfUpdateFailed);
     document.querySelectorAll("[data-companion-action]").forEach((btn) => {
       const action = btn.dataset.companionAction;
       const ok = allowed[action] === true && !companionBusy;
-      btn.disabled = !ok || (action === "apply_hub" && hubSelfUpdateFailed);
+      btn.disabled = !ok || (action === "apply_hub" && (hubSelfUpdateFailed || hubPhase !== ""));
       if (action === "apply_hub" && hubSelfUpdateFailed) {
         btn.title = "Самообновление не удалось — обновите установщиком" +
           (hubOutcome.rc === 2 ? " или перезапустите с правами администратора" : "");
+      } else if (action === "apply_hub" && hubPhase) {
+        btn.title = hubPhase === "waiting"
+          ? "Диспетчер уже обновляется"
+          : "Исход прошлого самообновления неизвестен — обновите установщиком";
       } else if (companionBusy) {
         btn.title = "Дождитесь завершения текущего действия";
       } else if (!enabled) {
@@ -5202,7 +5264,7 @@
       // ждёт человек, нажавший кнопку.
       const data = await apiSend("POST", path, {});
       if (action === "stage_installer" && data && ((data.result || data).reason === "up_to_date")) {
-        toast("Установлена актуальная версия — скачивать нечего");
+        if (btn.id !== "upd-hub-installer-btn") toast("Установлена актуальная версия — скачивать нечего");
       } else {
         toast(COMPANION_ACTION_DONE[action] || "Готово");
       }
@@ -5268,6 +5330,7 @@
       // сценарии: предпросмотр/подтверждение, ожидание перезапуска.
       btn.addEventListener("click", () => {
         const action = btn.dataset.companionAction;
+        if (btn.id === "upd-hub-installer-btn") return repairHubByInstaller(btn);
         if (action === "apply_installer") return installUpdateFlow(btn);
         if (action === "apply_hub") return applyHubFlow(btn);
         return runCompanionAction(action, btn);
