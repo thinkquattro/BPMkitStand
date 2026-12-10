@@ -34,10 +34,14 @@ pip-режиме отказывают `self_update_unsupported` ДО любог�
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -511,7 +515,10 @@ def self_update_outcome(state) -> Optional[dict]:
     launched = state.hub.get("self_update_launched")
     if not isinstance(launched, dict):
         return None
-    result_path = str(launched.get("result") or "")
+    return _read_outcome(str(launched.get("result") or ""))
+
+
+def _read_outcome(result_path: str) -> Optional[dict]:
     if not result_path:
         return None
     try:
@@ -529,6 +536,46 @@ def self_update_outcome(state) -> Optional[dict]:
         }
     except (TypeError, ValueError):
         return None
+
+
+#: Сколько живёт билет исхода: ожидание вкладки — 2 минуты, остальное — запас на
+#: медленный старт и сон машины.
+OUTCOME_TICKET_TTL_S = 15 * 60
+#: Предел длины причины в ответе без сессии (текст пишет помощник, не человек).
+_OUTCOME_REASON_LIMIT = 200
+
+
+def outcome_by_ticket(state, ticket: Optional[str]) -> Optional[dict]:
+    """Исход самообновления для вкладки, запустившей его: `{state, reason}`.
+
+    После перезапуска диспетчера сессия вкладки недействительна, и
+    `/api/companion/status` ей не ответит. Поэтому запуск помощника выдаёт вкладке
+    одноразовый случайный билет; в состоянии лежит только его SHA-256. По билету
+    отдаётся минимум: `ok`/`failed`/`pending` и текст причины — без путей, версий и
+    прочего состояния. `None` — билет неизвестен или просрочен.
+
+    `ok` — только если помощник доложил успех И отвечает версия не старше целевой:
+    иначе (ответил другой, прежний диспетчер) исход остаётся `pending`."""
+    record = state.hub.get("self_update_ticket")
+    if not ticket or not isinstance(record, dict):
+        return None
+    digest = hashlib.sha256(str(ticket).encode("utf-8")).hexdigest()
+    if not hmac.compare_digest(digest, str(record.get("sha256") or "")):
+        return None
+    try:
+        age = time.time() - float(record.get("issued_at"))
+    except (TypeError, ValueError):
+        return None
+    if not 0 <= age <= OUTCOME_TICKET_TTL_S:
+        return None
+    outcome = _read_outcome(str(record.get("result") or ""))
+    if outcome is None:
+        return {"state": "pending", "reason": ""}
+    if outcome["rc"] != 0:
+        return {"state": "failed", "reason": outcome["reason"][:_OUTCOME_REASON_LIMIT]}
+    if not _staged_not_newer(record):
+        return {"state": "pending", "reason": ""}
+    return {"state": "ok", "reason": ""}
 
 
 # ======================================================================================
@@ -592,6 +639,24 @@ def _ensure_target_writable(target: Path) -> None:
         raise _elevation_required_error(
             f"папка {target.parent} недоступна на запись (диспетчер установлен «для всех пользователей»)"
         ) from None
+
+
+def _prepare_helper_files(log_path: Path, result_path: Path) -> None:
+    """Убрать следы ПРОШЛОЙ попытки до запуска помощника.
+
+    Исход: иначе вкладка и окно приняли бы прежний отказ за исход новой попытки.
+    Журнал прежних версий писался не в UTF-8; дописывание к нему сделало бы файл
+    нечитаемым целиком — такой журнал откладывается в `*.old`."""
+    _unlink_quietly(result_path)
+    try:
+        log_path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        try:
+            os.replace(log_path, log_path.with_name(log_path.name + ".old"))
+        except OSError:
+            pass
+    except OSError:
+        pass
 
 
 def apply_self_update(state, ctx) -> dict:
@@ -677,6 +742,7 @@ def apply_self_update(state, ctx) -> dict:
 
     log_path = companion_workdir(ctx) / "hub_self_update.log"
     result_path = companion_workdir(ctx) / "hub_self_update_result.json"
+    _prepare_helper_files(log_path, result_path)
     try:
         pid = spawn_hidden(
             [str(src), _APPLY_FLAG, _TARGET_FLAG, target_exe,
@@ -693,6 +759,15 @@ def apply_self_update(state, ctx) -> dict:
         ) from None
 
     launched_at = utc_now_iso()
+    # Отдельно от `self_update_launched`: ту запись новый диспетчер снимает сразу
+    # после успешного обновления, а вкладка спросит исход уже у него.
+    ticket = secrets.token_urlsafe(32)
+    hub["self_update_ticket"] = {
+        "sha256": hashlib.sha256(ticket.encode("utf-8")).hexdigest(),
+        "issued_at": time.time(),
+        "version": record.get("version"),
+        "result": str(result_path),
+    }
     hub["self_update_launched"] = {
         "version": record.get("version"),
         "path": str(src),
@@ -716,5 +791,6 @@ def apply_self_update(state, ctx) -> dict:
         "waited_pid": current_pid,
         "launched_at": launched_at,
         "log": str(log_path),
+        "outcome_ticket": ticket,
         "reason": "hub_self_update_launched",
     }

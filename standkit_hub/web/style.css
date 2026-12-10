@@ -2925,6 +2925,11 @@ button.help-menu-item {
   display: none;
 }
 
+.upd-hub-fail {
+  margin: 4px 0 12px;
+  overflow-wrap: anywhere;
+}
+
 .upd-restart strong {
   color: var(--bpmkit-unknown);
 }

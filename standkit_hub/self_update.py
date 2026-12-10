@@ -31,7 +31,8 @@ exe> --wait-pid <pid старого процесса>` ДО того, как с�
 Нет прав на запись в `target` (установка «для всех пользователей» —
 `Program Files`) — попытка подмены даёт `PermissionError`/`OSError`, которую
 `run_self_update_helper` превращает в диагностическое сообщение в лог и
-код возврата 2 (elevation), НЕ поднимает UAC молча (SECURITY.md — тихое
+код возврата 2 (elevation) либо 4 (файл занят другой программой — Windows
+отвечает на это ТЕМ ЖЕ «отказано в доступе»), НЕ поднимает UAC молча (SECURITY.md — тихое
 повышение прав запрещено; человек видит текст в карточке ошибки ДО запуска
 помощника, см. `hub_channel.apply_self_update` про `ELEVATION_WINERROR`,
 здесь — симметричный случай уже ПОСЛЕ запуска, когда сама Windows не
@@ -72,6 +73,7 @@ RC_OK = 0
 RC_WAIT_TIMEOUT = 1
 RC_ELEVATION_REQUIRED = 2
 RC_LOCAL_IO = 3
+RC_FILE_BUSY = 4
 
 #: Человекочитаемые причины исходов помощника: помощник возвращает
 #: КОД, а окно «Обновления» и человек должны видеть ПРИЧИНУ с путём к журналу,
@@ -81,7 +83,19 @@ RC_REASONS = {
     RC_WAIT_TIMEOUT: "старый процесс диспетчера не завершился за отведённое время",
     RC_ELEVATION_REQUIRED: "нет прав администратора на запись в файл диспетчера",
     RC_LOCAL_IO: "не удалось подменить или запустить файл диспетчера",
+    RC_FILE_BUSY: "файл диспетчера занят другой программой (например, антивирусом)",
 }
+
+#: Отказ в доступе, причину которого выяснить не удалось: называем обе, а не
+#: выдаём догадку «нет прав» за факт.
+REASON_DENIED_UNCLEAR = (
+    "отказано в доступе к файлу диспетчера: нет прав администратора либо файл "
+    "занят или защищён от записи"
+)
+
+_ERROR_ACCESS_DENIED = 5
+#: ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION.
+_BUSY_WINERRORS = (32, 33)
 
 
 def _wait_for_exit(pid: int, *, timeout: float = WAIT_EXIT_TIMEOUT_S,
@@ -131,6 +145,59 @@ def _replace_with_retry(src: Path, dst: Path, *, attempts: int = REPLACE_ATTEMPT
     raise last
 
 
+def _open_for_replace(path: Path) -> Optional[int]:
+    """Код WinAPI попытки открыть `path` с правом DELETE (его и требует подмена):
+    0 — открылся, `None` — не Windows или проверить не удалось. Файл не меняется.
+
+    Права Windows проверяет РАНЬШЕ совместного доступа, поэтому 5 здесь — именно
+    нехватка прав, а 32 — права есть, но файл держит другой процесс."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        # DELETE, share read|write|delete, OPEN_EXISTING
+        handle = kernel32.CreateFileW(str(path), 0x00010000, 0x7, None, 3, 0, None)
+        if handle is None or handle == wintypes.HANDLE(-1).value:
+            return int(ctypes.get_last_error())
+        kernel32.CloseHandle(handle)
+        return 0
+    except Exception:  # noqa: BLE001 - диагностика не имеет права ронять помощника
+        return None
+
+
+def _classify_denied(target_path: Path) -> tuple:
+    """`(rc, причина)` для «отказано в доступе» при подмене `target_path`.
+
+    `os.replace` поверх файла, который держит другой процесс, отвечает той же
+    ошибкой 5, что и нехватка прав. Различаем пробой: папка доступна на запись,
+    а сам файл либо открыт кем-то ещё (32), либо открывается (исполняемый образ
+    запущен) — значит, занят."""
+    unclear = (RC_ELEVATION_REQUIRED, REASON_DENIED_UNCLEAR)
+    denied = (RC_ELEVATION_REQUIRED, RC_REASONS[RC_ELEVATION_REQUIRED])
+    code = _open_for_replace(target_path)
+    if code == _ERROR_ACCESS_DENIED:
+        return denied
+    if code not in (0,) + _BUSY_WINERRORS:
+        return unclear
+    probe = target_path.with_name(target_path.name + ".probe-%d" % os.getpid())
+    try:
+        probe.write_bytes(b"probe")
+        probe.unlink()
+    except OSError:
+        return denied
+    if not os.access(target_path, os.W_OK):  # атрибут «только чтение»
+        return unclear
+    return RC_FILE_BUSY, RC_REASONS[RC_FILE_BUSY]
+
+
 def _relaunch_previous(target_path: Path) -> None:
     """Поднять прежнюю версию диспетчера после неудачной подмены (best-effort)."""
     if not target_path.is_file():
@@ -145,8 +212,11 @@ def _relaunch_previous(target_path: Path) -> None:
                    "запустите диспетчер ярлыком", target_path, exc)
 
 
-def write_self_update_outcome(result_file: Optional[str], rc: int) -> None:
+def write_self_update_outcome(result_file: Optional[str], rc: int,
+                              reason: Optional[str] = None) -> None:
     """Записать исход помощника в `result_file` (JSON `{rc, reason, at}`).
+
+    `reason` — уточнённая причина; `None` — штатный текст кода (`RC_REASONS`).
 
     Best-effort и только для диагностики: сбой записи не должен ни ронять
     помощника, ни менять код возврата — иначе человек, у которого
@@ -156,7 +226,7 @@ def write_self_update_outcome(result_file: Optional[str], rc: int) -> None:
         return
     payload = {
         "rc": int(rc),
-        "reason": RC_REASONS.get(int(rc), "неизвестный исход"),
+        "reason": reason or RC_REASONS.get(int(rc), "неизвестный исход"),
         "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     try:
@@ -178,8 +248,8 @@ def run_self_update_helper(*, target: str, wait_pid: int,
    : его читает `standkit_companion.hub_channel.self_update_outcome`
     и отдаёт в `/api/companion/status`, чтобы окно «Обновления» узнало, ЧЕМ
     кончилось самообновление, а не висело «Диспетчер обновляется…» вечно."""
-    def _finish(rc: int) -> int:
-        write_self_update_outcome(result_file, rc)
+    def _finish(rc: int, reason: Optional[str] = None) -> int:
+        write_self_update_outcome(result_file, rc, reason)
         return rc
 
     target_path = Path(target)
@@ -207,18 +277,22 @@ def run_self_update_helper(*, target: str, wait_pid: int,
         _replace_with_retry(src_path, target_path)
     except OSError as exc:
         winerror = getattr(exc, "winerror", None)
-        if winerror == 5:  # ERROR_ACCESS_DENIED — нет прав записи в target
-            _log.error("самообновление диспетчера: нет прав на запись в %s (%s) — "
-                       "нужны права администратора", target_path, exc)
-            rc = RC_ELEVATION_REQUIRED
+        reason = None
+        if winerror == _ERROR_ACCESS_DENIED:
+            rc, reason = _classify_denied(target_path)
+        elif winerror in _BUSY_WINERRORS:
+            rc = RC_FILE_BUSY
         else:
-            _log.error("самообновление диспетчера: не удалось подменить %s: %s", target_path, exc)
             rc = RC_LOCAL_IO
+        _log.error("самообновление диспетчера: не удалось подменить %s: %s (%s)",
+                   target_path, reason or RC_REASONS[rc], exc)
         # Старый диспетчер уже вышел — без этого шага пользователь остался бы
         # вовсе без диспетчера. Поднимаем ПРЕЖНЮЮ версию (target не тронут:
         # подмена идёт через временный файл и os.replace).
+        # Исход пишем ДО запуска: поднятый диспетчер сразу отдаёт его окну.
+        _finish(rc, reason)
         _relaunch_previous(target_path)
-        return _finish(rc)
+        return rc
 
     _log.info("самообновление диспетчера: %s подменён, запускаю новую версию", target_path)
     launch_log = target_path.parent / "self_update_launch.log"

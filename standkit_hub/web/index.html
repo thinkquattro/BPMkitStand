@@ -1455,6 +1455,15 @@
           <button type="button" class="secondary" id="upd-elevation-restart-btn">Перезапустить с правами администратора</button>
         </div>
 
+        <!-- исход помощника самообновления диспетчера — причина с путём к журналу и
+             «Обновить установщиком» вместо вечного «Диспетчер обновляется…» (показ —
+             app.js::renderHubRow). Вне строк редакций: отказ виден и тогда, когда
+             сводка лицензии ещё не пришла и окно в свободном виде. -->
+        <div class="upd-restart upd-hub-fail" id="upd-hub-selfupdate-fail" hidden>
+          <strong>Обновление диспетчера не удалось.</strong> <span id="upd-hub-selfupdate-fail-text"></span>
+          <button type="button" class="secondary" id="upd-hub-installer-btn" data-companion-action="stage_installer" hidden>Обновить установщиком</button>
+        </div>
+
         <!-- Вариант А — редакция с лицензией (Companion). -->
         <div id="upd-paid-rows">
           <div class="upd-row">
@@ -1546,13 +1555,6 @@
               <div class="upd-sub upd-sub-inline" id="upd-hub-installer-note" hidden>Обновление — установщиком BPMkit</div>
               <div class="upd-restart" id="upd-hub-wait-note" hidden>
                 <strong>Диспетчер обновляется…</strong><span> сейчас он завершится и перезапустится новой версией — окно обновится само.</span>
-              </div>
-              <!-- исход помощника самообновления — причина с путём к
-                   журналу и кнопка «Обновить установщиком» вместо вечного
-                   «Диспетчер обновляется…» (показ — app.js::renderHubRow). -->
-              <div class="upd-restart" id="upd-hub-selfupdate-fail" hidden>
-                <strong>Обновление не удалось.</strong><span id="upd-hub-selfupdate-fail-text"></span>
-                <button type="button" class="secondary" id="upd-hub-installer-btn" data-companion-action="stage_installer" hidden>Обновить установщиком</button>
               </div>
             </div>
             <div class="upd-status">

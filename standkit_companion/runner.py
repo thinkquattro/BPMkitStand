@@ -1422,6 +1422,10 @@ class CompanionRunner:
         except Exception:  # noqa: BLE001 - статус не имеет права упасть из-за диска
             return {"mode": None, "frozen": hub_channel.is_frozen_hub(), "staged": None}
 
+    def self_update_outcome_by_ticket(self, ticket: Optional[str]) -> Optional[dict]:
+        """Исход самообновления по билету вкладки (см. `hub_channel.outcome_by_ticket`)."""
+        return hub_channel.outcome_by_ticket(self._state, ticket)
+
     def _skills_status(self) -> dict:
         try:
             return skills_channel.skills_status(self._state)

@@ -79,16 +79,76 @@ def test_apply_hub_error_shows_overlay_with_check_button_not_silent_error():
     assert "closeUpdatesDialog()" in body
 
 
-def test_wait_for_hub_restart_deadline_reads_reason_and_offers_check():
-    body = _extract_function(_read_js(), "waitForHubRestart")
+# Ответы диспетчера вкладке без сессии: probe — /api/version, outcome — исход по билету.
+WAIT_CASES = {
+    "failed": {"probe": "unauthorized", "outcome": {"state": "failed", "reason": "файл занят"}},
+    "ok": {"probe": "unauthorized", "outcome": {"state": "ok", "reason": ""}},
+    "pending": {"probe": "unauthorized", "outcome": {"state": "pending", "reason": ""}},
+    "no_endpoint": {"probe": "unauthorized", "outcome": None},
+    "down": {"probe": "down", "outcome": None},
+    "session": {"probe": "ok", "outcome": None},
+}
 
-    assert "readHubSelfUpdateReason()" in body
-    assert '"Проверить"' in body
-    assert "window.location.reload()" in body
 
-    reason_body = _extract_function(_read_js(), "readHubSelfUpdateReason")
-    assert 'apiGet("/api/companion/status")' in reason_body
-    assert "self_update_outcome" in reason_body
+@pytest.mark.skipif(__import__("shutil").which("node") is None,
+                    reason="node недоступен в этой среде")
+def test_wait_for_hub_restart_never_claims_success_without_outcome(tmp_path):
+    import shutil
+    import subprocess
+    js = _read_js()
+    functions = "\n".join(_extract_function(js, n) for n in (
+        "rememberPendingHubUpdate", "readHubUpdateOutcome", "showHubUpdateFailed",
+        "waitForHubRestart"))
+    script = f'''
+const cases = {json.dumps(WAIT_CASES, ensure_ascii=False)};
+const HUB_UPDATE_PENDING_KEY = "k", HUB_SHORTCUT_HINT = "ярлыком";
+const HUB_SELF_UPDATE_WAIT_MS = 120000, HUB_SELF_UPDATE_POLL_MS = 1500;
+const INSTALL_SESSION_WAIT_MS = 30000;
+let now = 0, current = null, overlay = null, reloads = 0, tickets = [], hubVersion = "1";
+Date.now = () => now;
+const sleep = async (ms) => {{ now += ms; }};
+const sessionStorage = {{ setItem() {{}} }};
+const window = {{ location: {{ reload() {{ reloads += 1; }} }} }};
+const probeHubByCookie = async () => current.probe;
+const showInstallOverlay = (text, hint, closable, label, handler) => {{
+  overlay = {{ text, hint, label: label || "", handler }}; }};
+const fetch = async (url, opts) => {{
+  tickets.push(url + " " + opts.headers["X-Standkit-Update-Ticket"]);
+  return {{ ok: !!current.outcome, json: async () => current.outcome }}; }};
+{functions}
+(async () => {{
+  const out = {{}};
+  for (const [name, c] of Object.entries(cases)) {{
+    now = 0; current = c; reloads = 0; tickets = [];
+    await waitForHubRestart({{ log: "C:\\\\hub_self_update.log", outcome_ticket: "T" }});
+    out[name] = {{ text: overlay.text, hint: overlay.hint, label: overlay.label, reloads, now,
+                  ticket: tickets[0] || "" }};
+    if (name === "failed") {{ await overlay.handler(); out.failed_click = overlay.hint; }}
+  }}
+  console.log(JSON.stringify(out));
+}})();
+'''
+    path = tmp_path / "wait.js"
+    path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([shutil.which("node"), str(path)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    r = json.loads(proc.stdout)
+
+    assert r["failed"]["text"] == "Обновление диспетчера не удалось."
+    assert "файл занят" in r["failed"]["hint"] and "hub_self_update.log" in r["failed"]["hint"]
+    assert r["failed"]["label"] == "Обновить установщиком"
+    assert r["failed"]["ticket"] == "/api/hub/self-update-outcome T"
+    assert r["failed"]["now"] < 120000
+    # Без сессии кнопка не молчит, а говорит, где открыть окно «Обновления».
+    assert "потеряла связь" in r["failed_click"]
+    assert r["ok"]["text"].startswith("Диспетчер обновлён и перезапущен")
+    for name in ("pending", "no_endpoint", "down"):
+        assert "обновлён и" not in r[name]["text"], name
+        assert "не удалось" in r[name]["text"] or "неизвестно" in r[name]["text"], name
+        assert "hub_self_update.log" in r[name]["hint"], name
+        assert r[name]["label"] == "Проверить", name
+    assert r["session"]["reloads"] == 1
 
 
 # ======================================================================================
@@ -222,7 +282,82 @@ def test_hub_status_exposes_self_update_outcome(tmp_path):
     assert hub_channel.self_update_outcome(state) is None
 
 
+def test_outcome_by_ticket_without_session_gives_minimum(tmp_path, monkeypatch):
+    """Вкладка без сессии читает исход по своему билету — и ничего сверх исхода."""
+    from tests import test_hub_companion_api as hub_api
+
+    monkeypatch.setattr(hub_channel, "is_frozen_hub", lambda: True)
+    monkeypatch.setattr(hub_channel, "_standkit_version", "0.12.39")
+    monkeypatch.setattr(hub_channel, "_ensure_target_writable", lambda target: None)
+    monkeypatch.setattr(hub_channel.signature, "decode_pubkey", lambda raw: b"pk")
+    monkeypatch.setattr(hub_channel.signature, "verify_artifact", lambda *a, **k: {})
+    monkeypatch.setattr(hub_channel, "spawn_hidden", lambda *a, **k: 7)
+    state = CompanionState(tmp_path / "companion-state.json")
+    _stage_hub_record(state, tmp_path, "0.12.40")
+    workdir = tmp_path / "companion"
+    workdir.mkdir()
+    result_file = workdir / "hub_self_update_result.json"
+    result_file.write_text('{"rc": 2, "reason": "прошлая попытка"}', encoding="utf-8")
+    log = workdir / "hub_self_update.log"
+    log.write_bytes(b"???? \x97 ????")
+
+    ticket = hub_channel.apply_self_update(state, FakeCtx(workdir=str(workdir)))["outcome_ticket"]
+
+    assert not log.exists() and (workdir / "hub_self_update.log.old").exists()
+    assert ticket not in (tmp_path / "companion-state.json").read_text(encoding="utf-8")
+    # Другой процесс (поднятый диспетчер) читает состояние с диска.
+    state = CompanionState.load(tmp_path / "companion-state.json")
+
+    class _Runner:
+        def self_update_outcome_by_ticket(self, value):
+            return hub_channel.outcome_by_ticket(state, value)
+
+        def stop(self, timeout=None):
+            pass
+
+    httpd = server_module.create_hub_server(
+        "127.0.0.1", 0, session_token="s" * 32,
+        config_path=hub_api._write_config(tmp_path, registry_path=hub_api._write_registry(tmp_path)))
+    httpd.companion_runner = _Runner()
+    import threading
+    import urllib.error
+    import urllib.request
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    def ask(value):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{httpd.server_address[1]}/api/hub/self-update-outcome",
+            headers={"X-Standkit-Update-Ticket": value} if value else {})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, None
+
+    try:
+        assert ask(ticket) == (200, {"state": "pending", "reason": ""})
+        self_update.write_self_update_outcome(str(result_file), self_update.RC_FILE_BUSY)
+        assert ask(ticket) == (200, {
+            "state": "failed", "reason": self_update.RC_REASONS[self_update.RC_FILE_BUSY]})
+        self_update.write_self_update_outcome(str(result_file), self_update.RC_OK)
+        # Помощник доложил успех, но отвечает прежняя версия — успех не утверждаем.
+        assert ask(ticket)[1]["state"] == "pending"
+        monkeypatch.setattr(hub_channel, "_standkit_version", "0.12.40")
+        hub_channel.hub_status(state)  # новый диспетчер снимает запись о запуске
+        assert ask(ticket) == (200, {"state": "ok", "reason": ""})
+        assert ask(None)[0] == ask("чужой".encode().hex())[0] == 404
+        state.hub["self_update_ticket"]["issued_at"] -= hub_channel.OUTCOME_TICKET_TTL_S + 1
+        assert ask(ticket)[0] == 404
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def test_render_hub_row_and_actions_reflect_self_update_outcome():
+    # Блок отказа стоит ДО строк редакций: виден и без сводки лицензии.
+    html = _read("index.html")
+    assert html.index('id="upd-hub-selfupdate-fail"') < html.index('id="upd-paid-rows"')
+
     js = _read_js()
 
     hub = _extract_function(js, "renderHubRow")

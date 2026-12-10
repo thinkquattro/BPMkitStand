@@ -23,6 +23,11 @@ standkit_agent.server: хаб должен разворачиваться без
     ни прочитать HttpOnly-cookie, ни продублировать его в заголовок) И
     совпадающий по loopback-хосту и порту ``Origin``/``Referer`` — иначе 403.
   - Никакого CORS (same-origin по дизайну).
+  - Единственное чтение под ``/api/*`` без сессии — ``GET
+    /api/hub/self-update-outcome``: вместо сессии (её обрывает перезапуск) —
+    случайный билет, выданный вкладке при запуске самообновления, в заголовке
+    ``X-Standkit-Update-Ticket``. Ответ — ``ok``/``failed``/``pending`` и текст
+    причины; чужой или просроченный билет — 404.
   - Статика (``/``, ``/static/*``) отдаётся БЕЗ авторизации — это только
     HTML/JS/CSS-оболочка без данных стенда, авторизация нужна исключительно
     для ``/api/*``.
@@ -257,6 +262,8 @@ _OP_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 # показать только диспетчер. GET — дешёвое чтение (кэш/ленивая проверка),
 # POST .../check — принудительная (та же форма ответа, см. _api_self_version).
 _SELF_VERSION_PATH = "/api/hub/self-version"
+_SELF_UPDATE_OUTCOME_PATH = "/api/hub/self-update-outcome"
+_UPDATE_TICKET_HEADER = "X-Standkit-Update-Ticket"
 _SELF_VERSION_CHECK_PATH = "/api/hub/self-version/check"
 
 # Поля формы регистрации, которые сервер готов принять и записать в Stand —
@@ -3622,6 +3629,26 @@ def make_handler(
                 status["patterns"] = patterns
             self._send_json(200, status)
 
+        def _api_self_update_outcome(self) -> None:
+            """Исход самообновления для вкладки, чья сессия оборвана перезапуском.
+
+            Авторизация — билет, а не сессия (см. шапку модуля). Любой отказ — один
+            и тот же 404: ни редакция, ни факт обновления без билета не видны."""
+            ticket = self.headers.get(_UPDATE_TICKET_HEADER)
+            outcome = None
+            if ticket and companion_available():
+                try:
+                    runner = self._companion_scheduler()
+                    if runner is None:
+                        runner = _companion_runner.build_runner(config_path)
+                    outcome = runner.self_update_outcome_by_ticket(ticket)
+                except Exception:  # noqa: BLE001 - без исхода вкладка скажет «неизвестно»
+                    outcome = None
+            if not outcome:
+                self._send_json(404, {"error": "not found"})
+                return
+            self._send_json(200, {"state": outcome["state"], "reason": outcome["reason"]})
+
         def _api_companion_patterns_stats(self) -> None:
             """Счётчик библиотеки паттернов и статус сверки индекса для окна «Обновления».
 
@@ -3795,6 +3822,11 @@ def make_handler(
                 if not self._authorize_read():
                     return
                 self._api_version()
+                return
+
+            if path == _SELF_UPDATE_OUTCOME_PATH:
+                # без _authorize_read намеренно: см. _api_self_update_outcome.
+                self._api_self_update_outcome()
                 return
 
             if path == _SELF_VERSION_PATH:

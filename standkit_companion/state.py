@@ -205,6 +205,8 @@ def _default_state() -> dict:
             "staged": None,
             "partial": None,
             "self_update_launched": None,
+            # билет вкладки на чтение исхода самообновления (хранится только SHA-256)
+            "self_update_ticket": None,
         },
         # узкий поток скиллов/плагина (kind=skills). Установленная
         # версия — не тут, а в маркере `%APPDATA%\\BPMkit\\skills\\installed.json`
