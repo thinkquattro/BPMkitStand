@@ -472,7 +472,7 @@ def license_info(settings, *, run: Optional[Callable] = None,
     cli, source = _resolve_cli(settings)
     if not cli:
         detail = describe_search_targets(_candidate_roots())
-        # GAP-1722: лицензия уже сохранялась (есть последняя удачная сводка) — CLI «не
+        # лицензия уже сохранялась (есть последняя удачная сводка) — CLI «не
         # найден» не делает её «свободной редакцией»: отдаём её же как companion/stale.
         good = _load_good()
         if good is not None:
