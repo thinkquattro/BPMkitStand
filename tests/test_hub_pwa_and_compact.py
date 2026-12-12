@@ -346,3 +346,14 @@ class TestGap1048TransportColumnWraps:
         assert "function transportParts(kind, host)" in js
         assert 'class="transport-host">${escapeHtml(host)}' in js
         assert 'class="transport-badge"' in js
+
+
+def test_transport_cell_shows_server_with_server_url_host():
+    """GAP-1528: ячейка транспорта для transport=server -- «server» + хост server_url."""
+    js = _read_web("app.js")
+    start = js.index("function transportCell(s)")
+    body = js[start:js.index("function transportParts(kind, host)")]
+    assert 's.transport === "server"' in body
+    assert "hostOf(s.server_url)" in body and 'const slabel = "server"' in body
+    assert body.index('s.transport === "server"') < body.index('s.transport !== "agent"')
+    assert 's.transport === "server"' in js[js.index("const noAgent"):js.index("const noAgent") + 120]

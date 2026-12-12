@@ -38,6 +38,12 @@ class Transport(str, Enum):
     # обещание было ложным: запись создавалась, а диспетчер падал на ней в
     # NotImplementedError и показывал «агент · unknown».
     HTTP = "http"
+    # Стенд обслуживает BPMkit Server: в записи только server_url (адрес сервера),
+    # server_stand (имя стенда на сервере) и server_secret_ref (ссылка на токен).
+    # Её пишет stand_register на стороне MCP (BPMkit/server/bpmkit/server_link.py);
+    # раньше диспетчер этого значения не знал и молча читал запись как local
+    # (GAP-1528), а сохранение из диспетчера могло переписать её в local.
+    SERVER = "server"
     # Задел на будущее — схема допускает значения, реализации пока нет.
     SSH = "ssh"
     WINRM = "winrm"
@@ -235,6 +241,10 @@ class Stand:
         «по схеме» (443/80), а не «адреса нет». Локальный стенд — как раньше:
         ``stand_scheme://stand_host:stand_port``, без порта адреса нет.
         """
+        if self.transport == Transport.SERVER:
+            # стенд за BPMkit Server: у записи нет веб-адреса самого стенда
+            # (stand_host/stand_port — дефолты локальной записи, не адрес)
+            return None
         is_http = self.effective_transport == Transport.HTTP
         if is_http:
             raw = str(self.extra.get("stand_url") or "").strip()
@@ -273,6 +283,16 @@ class Stand:
         if self.transport == Transport.AGENT and not (self.agent_url or "").strip():
             return Transport.HTTP
         return self.transport
+
+    @property
+    def server_url(self) -> str:
+        """Адрес BPMkit Server записи transport=server (поле живёт в ``extra``)."""
+        return str(self.extra.get("server_url") or "").strip()
+
+    @property
+    def server_stand(self) -> str:
+        """Имя стенда на BPMkit Server записи transport=server (поле в ``extra``)."""
+        return str(self.extra.get("server_stand") or "").strip()
 
     @property
     def transport_warning(self) -> Optional[str]:
@@ -315,6 +335,13 @@ class Stand:
                     "стенда без агента адрес обязан быть внешним — локальный означает, "
                     "что адрес не задан"
                 )
+        elif self.transport == Transport.SERVER:
+            # у стенда за BPMkit Server локальной папки нет по построению; нужны
+            # адрес сервера и имя стенда на нём (секрет-ссылка проверяется ядром)
+            if not self.server_url:
+                errors.append("transport=server требует server_url")
+            if not self.server_stand:
+                errors.append("transport=server требует server_stand")
         elif not self.stand_dir:
             errors.append("stand_dir не может быть пустым")
         if str(self.stand_scheme).lower() not in ("http", "https"):

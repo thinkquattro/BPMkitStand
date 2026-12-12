@@ -250,6 +250,12 @@ def _raise_unsupported(stand: Stand, name: str) -> NoReturn:
     заблуждение. Текст отказа совпадает с подсказкой у выключенных кнопок
     диспетчера, чтобы ответ был один и тот же, откуда бы его ни получили.
     """
+    if stand.transport == Transport.SERVER:
+        raise NotImplementedError(
+            f"стенд '{name}' обслуживает BPMkit Server ({stand.server_url or '?'}, "
+            f"стенд '{stand.server_stand or '?'}' на сервере): статус и управление "
+            "идут через ядро BPMkit (stand_status, stand_start), диспетчер их не опрашивает"
+        )
     if stand.effective_transport == Transport.HTTP:
         raise NotImplementedError(
             f"стенд '{name}': без агента управление процессом недоступно "

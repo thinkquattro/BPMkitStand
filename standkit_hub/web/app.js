@@ -1574,6 +1574,20 @@
         : "";
       return `<span class="transport-value" title="${escapeAttr(title)}">${transportParts(label, host)}</span>${badge}`;
     }
+    // Транспорт server — стенд обслуживает BPMkit Server (GAP-1528): раньше диспетчер
+    // читал такую запись как local. Показываем «server» и хост server_url вторым блоком, стенд на
+    // сервере — бейджем; полный адрес — в title.
+    if (s.transport === "server") {
+      const shost = s.server_url ? hostOf(s.server_url) : "";
+      const slabel = "server";
+      const sfull = s.server_url ? `${slabel} · ${s.server_url}` : slabel;
+      const sbadge = s.server_stand
+        ? `<span class="transport-badge"><span class="badge" title="${escapeAttr(
+            "стенд на сервере: " + s.server_stand
+          )}">стенд на сервере: ${escapeHtml(s.server_stand)}</span></span>`
+        : "";
+      return `<span class="transport-value" title="${escapeAttr(sfull)}">${transportParts(slabel, shost)}</span>${sbadge}`;
+    }
     if (s.transport !== "agent") return escapeHtml(s.transport || "—");
     const host = s.agent || (s.process && s.process.agent) || "";
     const full = host ? `агент · ${host}` : "агент";
@@ -1593,7 +1607,7 @@
     // Имя базы из реестра у стенда без агента — ничем не
     // подтверждённая строка: её состояние никто не проверял. Показывать её
     // цветом пробы значит выдавать запись реестра за факт.
-    if (s.transport === "http" || s.transport_warning) {
+    if (s.transport === "http" || s.transport === "server" || s.transport_warning) {
       return `<span class="value-cell value-skipped" title="${escapeAttr(
         "не проверяется без агента"
       )}">—</span>`;
@@ -1746,7 +1760,7 @@
     // Удалённый стенд без агента: кнопки процесса не «пока серые»,
     // а неприменимы в принципе — активная кнопка, которая ничего не может
     // сделать, и была жалобой владельца.
-    const noAgent = s.transport === "http" || !!s.transport_warning;
+    const noAgent = s.transport === "http" || s.transport === "server" || !!s.transport_warning;
     const startDisabled = noAgent || processState === "ok" || isStarting;
     const stopDisabled = noAgent || processState === "down";
     const restartDisabled = noAgent || processState === "down";

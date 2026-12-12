@@ -319,6 +319,9 @@ _REGISTER_ALLOWED_FIELDS = {
     "customer",
 }
 
+# Поля записи transport=server, которые разрешено менять из формы диспетчера.
+_SERVER_EDITABLE_FIELDS = {"description", "customer", "public_url"}
+
 # Поля объекта ``engine``, которые форма вправе записать (остальное в нём — дело
 # инструментов, а не формы). Значения — только строки.
 _ENGINE_FIELDS = ("type", "wsc_dll", "workspace_name", "web_app_path")
@@ -860,6 +863,10 @@ def _stand_entry(name: str, stand: Stand, status) -> dict:
         # Предупреждение по записи, которую диспетчер трактует не буквально
         # (legacy agent без agent_url → http). None — трактовка прямая.
         "transport_warning": stand.transport_warning,
+        # Запись transport=server: адрес BPMkit Server и имя стенда на нём для
+        # колонки «сервер · <хост>». У прочих транспортов ключей нет (None).
+        "server_url": (stand.server_url or None) if stand.transport == Transport.SERVER else None,
+        "server_stand": (stand.server_stand or None) if stand.transport == Transport.SERVER else None,
         "status": status_dict,
         # ``reason`` у http/redis — тот же приём, что у process.reason: без него
         # наружу уходил голый "down"/"—", и оператор не мог отличить закрытый
@@ -2193,6 +2200,24 @@ def make_handler(
                     continue  # пустые строки не пишем поверх дефолтов Stand
                 data[key] = value
 
+            server_ignored_warning = ""
+            if existing is not None and existing.transport == Transport.SERVER:
+                # Запись за BPMkit Server (GAP-1528): форма диспетчера её не
+                # описывает (ни server_*, ни локальных полей), поэтому правка из
+                # формы не вправе переписать транспорт в local и занести дефолты
+                # локального стенда. Принимаем только описательные поля.
+                current = existing.to_dict()
+                ignored = sorted(
+                    k for k, v in data.items()
+                    if k not in _SERVER_EDITABLE_FIELDS and v != current.get(k)
+                )
+                data = {k: v for k, v in data.items() if k in _SERVER_EDITABLE_FIELDS}
+                if ignored:
+                    server_ignored_warning = (
+                        "Запись обслуживается BPMkit Server: из диспетчера меняются только "
+                        "описание, заказчик и публичный адрес; остальные поля не сохранены ("
+                        + ", ".join(ignored) + "). Транспорт и server_* правятся через stand_register ядра."
+                    )
             if "engine" in data:
                 engine = data["engine"]
                 if engine is None:
@@ -2355,6 +2380,8 @@ def make_handler(
             if poller is not None:
                 poller.poke()
             result: dict = {"ok": True, "name": name}
+            if server_ignored_warning:
+                result["warnings"] = [server_ignored_warning]
             if update:
                 result["updated"] = True
             if secret_saved:
@@ -2367,10 +2394,11 @@ def make_handler(
                     "ok": reachable, "url": public_url + "/healthz", "detail": detail,
                 }
                 if not reachable:
-                    result["warnings"] = [
+                    result.setdefault("warnings", []).append(
                         f"Публичный адрес {public_url} сейчас недоступен ({detail}): запись "
                         "сохранена; проверьте адрес и публикацию маршрута этажа пользователя."
-                    ]
+                
+                    )
             self._send_json(200, result)
 
         def _api_stand_update(self) -> None:

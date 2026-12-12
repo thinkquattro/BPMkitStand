@@ -475,3 +475,20 @@ def test_string_redis_port_round_trips_as_int():
     # "6379" из старого реестра после записи обязано стать числом, а не строкой.
     stand = Stand.from_dict("s", {"stand_dir": "/opt/x", "redis_host": "h", "redis_port": "6379"})
     assert stand.to_dict()["redis_port"] == 6379
+
+
+def test_transport_server_is_known_valid_and_roundtrips():
+    """GAP-1528: transport=server не коэрсится в local, server_* не теряются, web_url нет."""
+    rec = {"transport": "server", "server_url": "https://bpmkit.example.test",
+           "server_stand": "crm-dev", "server_secret_ref": "bpmkit:crm-dev:token"}
+    stand = Stand.from_dict("srv", rec)
+    assert stand.transport == Transport.SERVER
+    assert stand.effective_transport == Transport.SERVER
+    assert (stand.server_url, stand.server_stand) == ("https://bpmkit.example.test", "crm-dev")
+    assert stand.validate() == []          # stand_dir у такой записи не требуется
+    assert stand.web_url() is None
+    assert stand.to_dict()["transport"] == "server"
+    assert Stand.from_dict("srv", stand.to_dict()).to_dict() == stand.to_dict()
+    assert any("server_url" in e for e in Stand.from_dict("x", {"transport": "server"}).validate())
+    # неизвестное будущее значение по-прежнему не роняет чтение
+    assert Stand.from_dict("y", {"transport": "carrier-pigeon", "stand_dir": "d"}).transport == Transport.LOCAL

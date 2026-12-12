@@ -865,3 +865,29 @@ class TestGap1463PublicUrl:
         assert 'id="register-public-url-empty-hint"' in html
         assert "public_url" in _client_register_field_names()
         assert "public_url" in _REGISTER_ALLOWED_FIELDS
+
+
+def test_update_of_server_record_keeps_transport_and_server_fields(tmp_path):
+    """GAP-1528: «Изменить» запись transport=server не переписывает её в local."""
+    base_url, token, _config_path, registry_path, _ = _start_hub(tmp_path, stand_name="existing")
+    registry = Registry.load(registry_path)
+    registry.add_existing(server_module.Stand.from_dict("srv", {
+        "transport": "server", "server_url": "https://bpmkit.example.test",
+        "server_stand": "crm-dev", "server_secret_ref": "bpmkit:crm-dev:token"}))
+    registry.save()
+    # форма присылает транспорт local/дефолты локального стенда и описание
+    status, body, _ = _request(base_url, "/api/stand/update", token=token, method="POST",
+                               origin=base_url, body={
+                                   "name": "srv", "transport": "local", "host_kind": "iis",
+                                   "stand_dir": str(tmp_path / "x"), "description": "описание"})
+    assert status == 200, body
+    assert body.get("warnings"), "пропущенные поля должны быть названы в warnings"
+    stand = Registry.load(registry_path).get("srv")
+    assert stand.transport.value == "server" and stand.stand_dir == ""
+    assert (stand.server_url, stand.server_stand) == ("https://bpmkit.example.test", "crm-dev")
+    assert stand.extra["server_secret_ref"] == "bpmkit:crm-dev:token"
+    assert stand.description == "описание"
+    status, listing, _ = _request(base_url, "/api/stands?probe=0", token=token)
+    row = next(s for s in listing["stands"] if s["name"] == "srv")
+    assert (row["transport"], row["server_url"], row["server_stand"]) == (
+        "server", "https://bpmkit.example.test", "crm-dev")
