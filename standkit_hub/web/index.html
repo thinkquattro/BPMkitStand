@@ -1455,6 +1455,13 @@
           <button type="button" class="secondary" id="upd-elevation-restart-btn">Перезапустить с правами администратора</button>
         </div>
 
+        <!-- GAP-1722: лицензия сохранена, но не принимается — те же каналы (только
+             чтение, кнопки выключены) и причина блокировки; app.js::applyUpdatesEditionView. -->
+        <div class="upd-elevation" id="upd-locked-banner" hidden>
+          <span id="upd-locked-reason"></span>
+          <button type="button" class="secondary" data-open-license>Открыть лицензию</button>
+        </div>
+
         <!-- Вариант А — редакция с лицензией (Companion). -->
         <div id="upd-paid-rows">
           <div class="upd-row">

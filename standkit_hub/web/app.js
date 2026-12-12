@@ -3360,6 +3360,22 @@
     return lic.edition === "companion" && LICENSE_CHANNEL_STATUSES.indexOf(lic.status) >= 0;
   }
 
+  // GAP-1722: лицензия сохранена, но не принимается (истекла / отозвана / не принята) —
+  // окно «Обновления» остаётся видимым: найденные каналом «доступна X» и причина
+  // блокировки на виду, кнопки действий выключены. Раньше такой вид падал в свободный
+  // (только диспетчер по PyPI + замок) и прятал найденное. Без сводки канала
+  // (lastCompanionStatus) показывать нечего — тогда прежний свободный вид.
+  function updatesLockReason() {
+    const lic = lastLicense || {};
+    if (lic.edition !== "companion" || LICENSE_CHANNEL_STATUSES.indexOf(lic.status) >= 0) return "";
+    const label = (LICENSE_STATE_LABELS[lic.status] || [])[0];
+    return label ? `Лицензия ${label}` : "";
+  }
+
+  function updatesLocked() {
+    return !!companionAvailable && !!lastCompanionStatus && !!updatesLockReason();
+  }
+
   // --- режим обновлений MCP (companion.update_mode) и раскатка ---
   //
   // Переключатель в окне и поле «Настройки → Обновления» — одно значение конфига.
@@ -3547,16 +3563,32 @@
 
   function applyUpdatesEditionView() {
     const paid = !!companionAvailable && licenseChannelOk();
+    // GAP-1722: заблокированный вид — те же 4 канала (только чтение) + причина.
+    const locked = !paid && updatesLocked();
+    const showChannels = paid || locked;
     const paidRows = byId("upd-paid-rows");
     const freeRows = byId("upd-free-rows");
-    if (paidRows) paidRows.hidden = !paid;
-    if (freeRows) freeRows.hidden = paid;
+    if (paidRows) paidRows.hidden = !showChannels;
+    if (freeRows) freeRows.hidden = showChannels;
+    const lockBanner = byId("upd-locked-banner");
+    if (lockBanner) lockBanner.hidden = !locked;
+    const lockReason = byId("upd-locked-reason");
+    if (lockReason) {
+      lockReason.textContent = locked
+        ? `${updatesLockReason()} — установка и скачивание отключены, найденные версии показаны для справки.`
+        : "";
+    }
 
     const title = byId("updates-title");
-    if (title) title.textContent = paid ? "Обновления BPMkit" : "Обновления";
+    if (title) title.textContent = showChannels ? "Обновления BPMkit" : "Обновления";
 
     const footerNote = byId("updates-footer-note");
-    if (footerNote) footerNote.textContent = updatesFooterText(paid, lastSelfVersion);
+    if (footerNote) {
+      footerNote.textContent = locked
+        ? "Канал обновлений заблокирован до восстановления лицензии"
+        : updatesFooterText(paid, lastSelfVersion);
+    }
+    updateCompanionActions(lastCompanionStatus);
     // правка владельца: кнопка переехала в шапку и теперь несёт SVG-иконку
     // ⟳ — подпись меняет вложенный <span>, не весь textContent кнопки (иначе иконка
     // стирается).
@@ -3568,7 +3600,7 @@
 
     const checkedAt = byId("updates-checked-at");
     if (checkedAt) {
-      if (paid) {
+      if (showChannels) {
         const rel = releasesBlock(lastCompanionStatus);
         checkedAt.textContent = rel.last_check_at ? `проверено ${describeMoment(rel.last_check_at)}` : "";
       } else if (lastSelfVersion && lastSelfVersion.checked_at) {
@@ -5040,10 +5072,13 @@
     const hubSelfUpdateFailed = !!(hubOutcome && hubOutcome.rc !== 0);
     document.querySelectorAll("[data-companion-action]").forEach((btn) => {
       const action = btn.dataset.companionAction;
-      const ok = allowed[action] === true && !companionBusy;
+      const locked = updatesLocked();
+      const ok = allowed[action] === true && !companionBusy && !locked;
       btn.disabled = !ok || (action === "apply_hub" && hubSelfUpdateFailed);
       if (action === "apply_hub" && hubSelfUpdateFailed) {
         btn.title = "Самообновление не удалось — обновите установщиком или перезапустите с правами администратора";
+      } else if (locked) {
+        btn.title = `${updatesLockReason()} — действие недоступно`;
       } else if (companionBusy) {
         btn.title = "Дождитесь завершения текущего действия";
       } else if (!enabled) {

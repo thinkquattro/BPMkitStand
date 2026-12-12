@@ -471,7 +471,17 @@ def license_info(settings, *, run: Optional[Callable] = None,
     """
     cli, source = _resolve_cli(settings)
     if not cli:
-        return _free_snapshot(describe_search_targets(_candidate_roots()))
+        detail = describe_search_targets(_candidate_roots())
+        # GAP-1722: лицензия уже сохранялась (есть последняя удачная сводка) — CLI «не
+        # найден» не делает её «свободной редакцией»: отдаём её же как companion/stale.
+        good = _load_good()
+        if good is not None:
+            snap = dict(good)
+            snap.update({"ok": True, "edition": EDITION_COMPANION, "stale": True,
+                         "check_failed": True, "check_error": _clip(detail),
+                         "cli": None, "cli_source": None})
+            return snap
+        return _free_snapshot(detail)
 
     key = tuple(cli) + LICENSE_INFO_TAIL
     fail_key = ("fail",) + key
