@@ -3315,3 +3315,12 @@ button.small { padding: 3px 10px; font-size: 12px; }
   text-decoration: underline;
   text-underline-offset: 2px;
 }
+
+/* «Подключение по сети»: поля настройки свёрнуты под «Подробнее». */
+.mcp-net-more { margin-top: 10px; }
+.mcp-net-more > summary {
+  cursor: pointer;
+  color: var(--bpmkit-primary);
+  font-size: 13px;
+  margin-bottom: 8px;
+}

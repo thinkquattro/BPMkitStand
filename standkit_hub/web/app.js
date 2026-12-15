@@ -4682,12 +4682,9 @@
       const copy = h.snippet_stdio
         ? `<button type="button" class="secondary small" data-mcp-copy="${escapeAttr(h.id)}" data-kind="stdio" title="Фрагмент конфига этого хоста с путём к BPMkit.exe">Копировать</button>`
         : "";
-      const copyNet = h.snippet_remote
-        ? ` <button type="button" class="link-btn" data-mcp-copy="${escapeAttr(h.id)}" data-kind="remote" title="Фрагмент для подключения по сети: адрес и &lt;токен&gt; вместо токена">по сети</button>`
-        : "";
       return `<tr><td>${escapeHtml(h.label)}${h.found ? "" : '<span class="mcp-host-hint">не найден на машине</span>'}</td>` +
         `<td>${hostConnectedCell(h)}</td><td>${hostNowCell(byHost[h.id] || [], installed)}</td>` +
-        `<td class="mcp-host-copy">${copy}${copyNet}</td></tr>`;
+        `<td class="mcp-host-copy">${copy}</td></tr>`;
     }).join("");
     unmatched.forEach((p) => {
       html += `<tr><td>${escapeHtml(p.host_label || "неизвестный хост")}</td><td><span class="mcp-no">неизвестно</span></td>` +
@@ -4707,7 +4704,7 @@
       btn.addEventListener("click", () => {
         const host = hosts.find((h) => h.id === btn.dataset.mcpCopy);
         if (!host) return;
-        copyText(btn.dataset.kind === "remote" ? host.snippet_remote : host.snippet_stdio);
+        copyText(host.snippet_stdio);
       });
     });
   }
@@ -4729,6 +4726,15 @@
       }
       await refreshMcpOverview(false);
       refreshCompanionStatus({ quiet: true });
+    });
+    // Один фрагмент для подключения по сети (родной http: Claude Code, Cursor, VS Code и
+    // другие хосты, умеющие URL); токен -- заглушкой, его копирует отдельная кнопка.
+    const netSnippet = byId("mcp-copy-net-snippet-btn");
+    if (netSnippet) netSnippet.addEventListener("click", () => {
+      const url = ((lastMcpOverview || {}).remote || {}).url ||
+        (byId("mcpremote-url") || {}).textContent || "";
+      copyText(JSON.stringify({ mcpServers: { BPMkit: {
+        type: "http", url: url.trim(), headers: { Authorization: "Bearer <токен>" } } } }, null, 2));
     });
     const token = byId("mcp-copy-token-btn");
     if (token) token.addEventListener("click", async () => {
