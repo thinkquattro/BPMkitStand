@@ -30,6 +30,7 @@ from typing import Any, Optional
 from standkit.registry import bpmkit_config_dir
 
 from . import fsutil
+from .mcp_runtime import runtime_summary
 from .patterns import compare_versions
 
 __all__ = ["STATE_FILE_NAME", "SHARED_KEYS", "CompanionState", "state_path", "utc_now_iso"]
@@ -475,7 +476,8 @@ class CompanionState:
         del history[RELEASE_HISTORY_KEEP:]
 
     # -- сводка для UI -------------------------------------------------------------------
-    def summary(self, disk_version: Optional[str] = None) -> dict[str, Any]:
+    def summary(self, disk_version: Optional[str] = None,
+                mcp_processes: Optional[list] = None) -> dict[str, Any]:
         """Плоская карточка состояния для `/api/companion/status` и `self_check` MCP.
 
         `disk_version` -- версия поставки по `manifest.json` на диске (её пишет
@@ -526,6 +528,21 @@ class CompanionState:
         restart_required = bool(rel.get("restart_required")) or bool(
             running_version and current_version and current_version_source != "running"
             and compare_versions(current_version, running_version) > 0)
+        # живые процессы MCP по маркерам (`mcp_runtime.mcp_processes`). Переданы --
+        # перезапуск нужен ТОЛЬКО при живом процессе старой версии: нет процессов -- MCP
+        # поднимется новой версией при открытии хоста, маркер умершего процесса не в счёт.
+        mcp_runtime = None
+        if mcp_processes is not None:
+            mcp_runtime = runtime_summary(
+                list(mcp_processes),
+                current_version if current_version_source != "running" else None,
+                compare_versions)
+            running_version = mcp_runtime["running_version"]
+            restart_required = mcp_runtime["state"] == "stale"
+            mcp_runtime["processes"] = [
+                {k: item.get(k) for k in ("pid", "version", "started_at", "host",
+                                          "host_label", "host_id", "transport")}
+                for item in mcp_processes]
         #: подготовленная версия ИЛИ известная более новая, чем
         # действующая (маркер/приближение выше) — сравнивать строкой нельзя
         # ("0.9.0" > "0.10.0" как строки), только посегментно.
@@ -581,7 +598,11 @@ class CompanionState:
                 # `mcp_runtime.json`), отдельно от того, что канал считает установленным
                 # (`current_version` выше). `None` — маркера не видно.
                 "running_version": running_version,
-                "running_started_at": rel.get("running_started_at"),
+                "running_started_at": (mcp_runtime["running_started_at"] if mcp_runtime
+                                       else rel.get("running_started_at")),
+                # где работает MCP -- состояние, хосты, процессы (None -- не
+                # считали: вызов без списка процессов, прежнее поведение).
+                "mcp_runtime": mcp_runtime,
                 # состав обновления/известные проблемы, попутный запрос
                 # `GET /v1/version/latest` при проверке релиза.
                 "release_notes_version": rel.get("release_notes_version"),

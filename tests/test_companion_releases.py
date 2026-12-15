@@ -561,7 +561,10 @@ def test_apply_staged_backs_up_replaces_and_demands_restart(env):
     assert state.releases["restart_required"] is True, (
         "подмена файла НЕ перезапускает работающий MCP-сервер — без этого флага "
         "пользователь считал бы обновление уже действующим")
-    assert "перезапустите claude desktop" in result["message"].lower()
+    # текст не называет один хост: MCP подключают к разным ИИ-хостам, а без запущенного
+    # MCP перезапуск не нужен вовсе.
+    assert "перезапустите этот хост" in result["message"].lower()
+    assert "claude desktop" not in result["message"].lower()
     assert result["version"] == "0.307.0"
     assert result["previous_version"] == "0.300.0"
     assert releases.staged_info(state) is None

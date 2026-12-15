@@ -442,7 +442,8 @@ def test_ui_has_remote_pane_and_wiring():
     web = Path(server_module.__file__).parent / "web"
     html = (web / "index.html").read_text(encoding="utf-8")
     js = (web / "app.js").read_text(encoding="utf-8")
-    assert 'data-pane="mcp-remote"' in html
+    # подключение по сети живёт подразделом раздела «MCP-сервер»
+    assert 'data-pane="mcp"' in html and 'id="mcp-net"' in html
     for name in ("remote_host", "remote_port", "remote_profile", "remote_token_ref",
                  "remote_allow_query_token", "remote_autostart"):
         assert f'name="{name}"' in html

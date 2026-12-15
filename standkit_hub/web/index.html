@@ -71,6 +71,9 @@
       <span>Обновления</span>
       <span class="upd-badge" id="updates-badge" hidden>1</span>
     </button>
+    <button id="mcp-chip" class="mcp-chip" type="button" hidden title="MCP-сервер: где работает">
+      <span class="mcp-chip-dot" aria-hidden="true"></span><span id="mcp-chip-text">MCP</span>
+    </button>
     <button id="btn-settings" class="topbar-btn" type="button" title="Настройки" aria-label="Настройки">
       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
     </button>
@@ -670,7 +673,6 @@
             <col class="col-stand" />
             <col class="col-transport" />
             <col class="col-process" />
-            <col class="col-http" />
             <col class="col-db" />
             <col class="col-redis" />
             <col class="col-actions" />
@@ -678,9 +680,8 @@
           <thead>
             <tr>
               <th>Стенд</th>
-              <th>Транспорт</th>
-              <th>Процесс</th>
-              <th>HTTP</th>
+              <th>Расположение</th>
+              <th>Состояние</th>
               <th>БД</th>
               <th>Redis</th>
               <th>Действия</th>
@@ -762,14 +763,15 @@
       <form id="settings-form" class="settings-form settings-layout">
         <nav class="settings-rail" id="settings-rail" aria-label="Разделы настроек">
           <div class="settings-rail-title">Настройки</div>
-          <button type="button" data-pane="general" class="active">Основные</button>
-          <button type="button" data-pane="license">Лицензия</button>
-          <button type="button" data-pane="consent">Данные и телеметрия</button>
-          <button type="button" data-pane="updates" id="rail-updates" hidden>Обновления</button>
-          <button type="button" data-pane="remote">Удалённые стенды</button>
-          <button type="button" data-pane="agent">Локальный агент</button>
-          <button type="button" data-pane="mcp-remote">Удалённый режим MCP</button>
-          <button type="button" data-pane="about">О программе</button>
+          <button type="button" data-pane="general" class="active"><svg class="rail-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span>Основные</span></button>
+          <button type="button" data-pane="mcp"><svg class="rail-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="6" rx="1.5"/><rect x="4" y="14" width="16" height="6" rx="1.5"/><path d="M8 7h.01M8 17h.01"/></svg><span>MCP-сервер</span></button>
+          <button type="button" data-pane="license"><svg class="rail-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="4"/><path d="M11 12l8-8M16 7l2 2M14 9l2 2"/></svg><span>Лицензия</span></button>
+          <button type="button" data-pane="updates" id="rail-updates" hidden><svg class="rail-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg><span>Обновления</span></button>
+          <div class="settings-rail-sep" aria-hidden="true"></div>
+          <button type="button" data-pane="consent" class="rail-minor"><svg class="rail-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 3v6c0 4.5-3.4 8-8 9-4.6-1-8-4.5-8-9V6z"/></svg><span>Данные и телеметрия</span></button>
+          <button type="button" data-pane="remote" class="rail-minor"><svg class="rail-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.6-3.8-9S9.5 5.6 12 3z"/></svg><span>Удалённые стенды</span></button>
+          <button type="button" data-pane="agent" class="rail-minor"><svg class="rail-ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg><span>Локальный агент</span></button>
+          <button type="button" data-pane="about" class="rail-minor"><svg class="rail-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg><span>О программе</span></button>
         </nav>
 
         <div class="settings-panes">
@@ -888,6 +890,130 @@
               <button type="button" id="install-shortcut-btn" class="secondary">Создать ярлык на рабочем столе</button>
               <span id="settings-status" class="status-text"></span>
             </div>
+          </div>
+
+          <!-- ── MCP-сервер: где работает MCP, к каким хостам подключён ───── -->
+          <div class="settings-pane" data-pane="mcp" id="settings-mcp">
+            <h2>MCP-сервер</h2>
+            <div class="mcp-cards">
+              <div class="mcp-card">
+                <div class="mcp-card-k">Установлена</div>
+                <div class="mcp-card-v" id="mcp-installed">…</div>
+                <div class="mcp-card-sub" id="mcp-installed-sub"></div>
+              </div>
+              <div class="mcp-card">
+                <div class="mcp-card-k">Работает</div>
+                <div class="mcp-card-v" id="mcp-running">…</div>
+                <div class="mcp-card-sub" id="mcp-running-sub"></div>
+              </div>
+              <div class="mcp-card">
+                <div class="mcp-card-k">Лицензия</div>
+                <div class="mcp-card-v" id="mcp-license">…</div>
+                <div class="mcp-card-sub" id="mcp-license-sub"></div>
+              </div>
+            </div>
+            <div class="mcp-state-note" id="mcp-state-note" hidden></div>
+            <div class="mcp-hosts-head">
+              <h3>Хосты на этой машине</h3>
+              <button type="button" class="secondary small" id="mcp-hosts-refresh-btn" title="Перечитать конфиги хостов">Обновить</button>
+            </div>
+            <table class="mcp-hosts">
+              <thead>
+                <tr><th>Хост</th><th>Подключён</th><th>Сейчас</th><th></th></tr>
+              </thead>
+              <tbody id="mcp-hosts-tbody">
+                <tr><td colspan="4" class="muted">Загрузка…</td></tr>
+              </tbody>
+            </table>
+            <small class="field-hint" id="mcp-hosts-error" role="status"></small>
+            <div class="mcp-actions">
+              <button type="button" id="mcp-restart-btn" class="secondary">Перезапустить MCP</button>
+              <button type="button" id="mcp-copy-token-btn" class="secondary">Скопировать токен подключения по сети</button>
+            </div>
+            <small class="field-hint">«Перезапустить MCP» завершает работающие процессы MCP. Хост поднимет MCP при следующем вызове;
+              если не поднимает, перезапустите хост.</small>
+            <small class="field-hint" id="mcp-action-msg" role="status"></small>
+
+            <!-- Подключение по сети (BPMkit.exe serve-http): бывший раздел «Удалённый режим MCP». -->
+            <section class="mcp-net" id="mcp-net">
+            <h3>Подключение по сети</h3>
+            <p class="pane-lead">Нужно, только если ИИ-хост на другой машине или умеет подключать MCP только по адресу (URL).
+              Обычные хосты на этой машине запускают MCP сами, здесь ничего настраивать не нужно.</p>
+            <p class="field-hint">Сервер BPMkit по адресу (Streamable HTTP и токен): платформа ИИ-агентов BPMSoft 2.0,
+              облачные агентные платформы. Запускается <code>BPMkit.exe serve-http</code> процессом вашего пользователя, без окна.</p>
+            <div class="agent-state-row">
+              <span>Состояние: <span id="mcpremote-status">…</span></span>
+              <button type="button" id="mcpremote-start-btn">Запустить</button>
+              <button type="button" id="mcpremote-stop-btn" class="secondary">Остановить</button>
+              <span id="mcpremote-error" class="error-text"></span>
+            </div>
+            <div class="agent-state-row" id="mcpremote-url-row">
+              <span>Адрес подключения: <code id="mcpremote-url">…</code></span>
+              <button type="button" id="mcpremote-copy-url-btn" class="secondary">Копировать</button>
+            </div>
+            <div class="form-row">
+              <label>Адрес (интерфейс)
+                <input type="text" name="remote_host" />
+              </label>
+              <label>Порт
+                <input type="number" name="remote_port" min="1" max="65535" />
+              </label>
+            </div>
+            <small class="field-hint">127.0.0.1 - только эта машина. Чтобы подключались с других машин,
+              укажите 0.0.0.0 (токен обязателен всегда).</small>
+            <label>Профиль инструментов
+              <input type="text" name="remote_profile" />
+              <small class="field-hint">default, cursor, all (все инструменты), auto (по клиенту).
+                Скрытые профилем инструменты остаются доступны через tool_find  bpmkit_call.</small>
+            </label>
+            <label>Токен доступа
+              <span class="secret-row">
+                <input type="text" name="remote_token_ref" />
+                <button type="button" class="set-secret-btn secondary" data-ref-field="remote_token_ref">Задать…</button>
+                <span class="secret-status" data-ref-status="remote_token_ref"></span>
+              </span>
+              <small class="field-hint">Ссылка на секрет, а не сам токен; значение здесь не показывается.</small>
+            </label>
+            <div class="agent-state-row">
+              <span>Создать токен: <code id="mcpremote-token-hint">BPMkit.exe setup remote-token --generate --show</code></span>
+              <button type="button" id="mcpremote-copy-token-hint-btn" class="secondary">Копировать команду</button>
+              <button type="button" id="mcpremote-generate-token-btn" class="secondary">Сгенерировать токен</button>
+            </div>
+            <small class="field-hint" id="mcpremote-token-msg" role="status"></small>
+            <small class="field-hint">Токен хранится в хранилище секретов BPMkit - оттуда его читает сервер
+              удалённого режима. «Сгенерировать токен» создаёт его без показа; чтобы увидеть значение
+              (перенести клиенту заголовком <code>Authorization: Bearer &lt;токен&gt;</code>), выполните
+              команду выше в своём терминале при первом создании либо <code>BPMkit.exe setup secrets get</code>.
+              «Задать…» у ссылки сохраняет введённое значение туда же.</small>
+            <label class="checkbox-label">
+              <input type="checkbox" name="remote_allow_query_token" />
+              Принимать токен и в адресе (<code>?token=…</code>)
+            </label>
+            <p class="field-hint field-hint-warn">Только для клиентов без заголовков (запись McpConnection
+              платформы ИИ-агентов BPMSoft 2.0): токен в адресе оседает в журналах прокси и в базе клиента.</p>
+            <p class="field-hint field-hint-warn" id="mcpremote-query-warn" hidden>Внимание: адрес не loopback, а TLS
+              здесь нет -- токен в адресе пойдёт по сети открытым текстом (HTTP). Используйте только в доверенной сети
+              или за обратным прокси с TLS.</p>
+            <label class="checkbox-label">
+              <input type="checkbox" name="remote_autostart" />
+              Запускать вместе с диспетчером
+            </label>
+            <div class="agent-state-row">
+              <span>Автозапуск при входе в Windows: <span id="mcpremote-logon-status">…</span></span>
+              <button type="button" id="mcpremote-logon-btn" class="secondary">Включить</button>
+              <span id="mcpremote-logon-error" class="error-text"></span>
+            </div>
+            <small class="field-hint">Задача Планировщика Windows «при входе» от вашей учётной записи, без прав
+              администратора: после перезагрузки хоста сервер поднимется сразу при входе, диспетчер открывать не нужно.
+              В задаче те же адрес, порт, профиль и ссылка на токен (сам токен в неё не попадает); сменили настройки —
+              нажмите «Обновить задачу». Токен должен быть создан заранее.</small>
+            <small class="field-hint">Службы Windows нет: иначе после перезагрузки хоста режим поднимется,
+              когда запустится диспетчер. Настройки применяются при следующем запуске.
+              Сервер продолжает работать и после закрытия диспетчера - остановить его можно только кнопкой «Остановить».</small>
+            <div class="panel-toolbar pane-actions">
+              <button type="submit">Сохранить</button>
+            </div>
+          </section>
           </div>
 
           <!-- ── Лицензия ─────────────────────────────────────────────── -->
@@ -1113,91 +1239,12 @@
             </div>
           </div>
 
-          <!-- ── Удалённый режим MCP (BPMkit.exe serve-http) ─── -->
-          <div class="settings-pane" data-pane="mcp-remote">
-            <h2>Удалённый режим MCP</h2>
-            <p class="pane-lead">Сервер BPMkit по адресу (Streamable HTTP + токен) для платформ и IDE,
-              которые подключают MCP по URL: платформа ИИ-агентов BPMSoft 2.0, облачные агентные
-              платформы, Cursor/VS Code. Это не то же самое, что «Удалённые стенды» и «Локальный агент».
-              Запускается <code>BPMkit.exe serve-http</code> процессом вашего пользователя, без окна.</p>
-            <div class="agent-state-row">
-              <span>Состояние: <span id="mcpremote-status">…</span></span>
-              <button type="button" id="mcpremote-start-btn">Запустить</button>
-              <button type="button" id="mcpremote-stop-btn" class="secondary">Остановить</button>
-              <span id="mcpremote-error" class="error-text"></span>
-            </div>
-            <div class="agent-state-row" id="mcpremote-url-row">
-              <span>Адрес подключения: <code id="mcpremote-url">…</code></span>
-              <button type="button" id="mcpremote-copy-url-btn" class="secondary">Копировать</button>
-            </div>
-            <div class="form-row">
-              <label>Адрес (интерфейс)
-                <input type="text" name="remote_host" />
-              </label>
-              <label>Порт
-                <input type="number" name="remote_port" min="1" max="65535" />
-              </label>
-            </div>
-            <small class="field-hint">127.0.0.1 — только эта машина. Чтобы подключались с других машин,
-              укажите 0.0.0.0 (токен обязателен всегда).</small>
-            <label>Профиль инструментов
-              <input type="text" name="remote_profile" />
-              <small class="field-hint">default, cursor, all (все инструменты), auto (по клиенту).
-                Скрытые профилем инструменты остаются доступны через tool_find → bpmkit_call.</small>
-            </label>
-            <label>Токен доступа
-              <span class="secret-row">
-                <input type="text" name="remote_token_ref" />
-                <button type="button" class="set-secret-btn secondary" data-ref-field="remote_token_ref">Задать…</button>
-                <span class="secret-status" data-ref-status="remote_token_ref"></span>
-              </span>
-              <small class="field-hint">Ссылка на секрет, а не сам токен; значение здесь не показывается.</small>
-            </label>
-            <div class="agent-state-row">
-              <span>Создать токен: <code id="mcpremote-token-hint">BPMkit.exe setup remote-token --generate --show</code></span>
-              <button type="button" id="mcpremote-copy-token-hint-btn" class="secondary">Копировать команду</button>
-              <button type="button" id="mcpremote-generate-token-btn" class="secondary">Сгенерировать токен</button>
-            </div>
-            <small class="field-hint" id="mcpremote-token-msg" role="status"></small>
-            <small class="field-hint">Токен хранится в хранилище секретов BPMkit — оттуда его читает сервер
-              удалённого режима. «Сгенерировать токен» создаёт его без показа; чтобы увидеть значение
-              (перенести клиенту заголовком <code>Authorization: Bearer &lt;токен&gt;</code>), выполните
-              команду выше в своём терминале при первом создании либо <code>BPMkit.exe setup secrets get</code>.
-              «Задать…» у ссылки сохраняет введённое значение туда же.</small>
-            <label class="checkbox-label">
-              <input type="checkbox" name="remote_allow_query_token" />
-              Принимать токен и в адресе (<code>?token=…</code>)
-            </label>
-            <p class="field-hint field-hint-warn">Только для клиентов без заголовков (запись McpConnection
-              платформы ИИ-агентов BPMSoft 2.0): токен в адресе оседает в журналах прокси и в базе клиента.</p>
-            <p class="field-hint field-hint-warn" id="mcpremote-query-warn" hidden>Внимание: адрес не loopback, а TLS
-              здесь нет -- токен в адресе пойдёт по сети открытым текстом (HTTP). Используйте только в доверенной сети
-              или за обратным прокси с TLS.</p>
-            <label class="checkbox-label">
-              <input type="checkbox" name="remote_autostart" />
-              Запускать вместе с диспетчером
-            </label>
-            <div class="agent-state-row">
-              <span>Автозапуск при входе в Windows: <span id="mcpremote-logon-status">…</span></span>
-              <button type="button" id="mcpremote-logon-btn" class="secondary">Включить</button>
-              <span id="mcpremote-logon-error" class="error-text"></span>
-            </div>
-            <small class="field-hint">Задача Планировщика Windows «при входе» от вашей учётной записи, без прав
-              администратора: после перезагрузки хоста сервер поднимется сразу при входе, диспетчер открывать не нужно.
-              В задаче те же адрес, порт, профиль и ссылка на токен (сам токен в неё не попадает); сменили настройки —
-              нажмите «Обновить задачу». Токен должен быть создан заранее.</small>
-            <small class="field-hint">Службы Windows нет: иначе после перезагрузки хоста режим поднимется,
-              когда запустится диспетчер. Настройки применяются при следующем запуске.
-              Сервер продолжает работать и после закрытия диспетчера — остановить его можно только кнопкой «Остановить».</small>
-            <div class="panel-toolbar pane-actions">
-              <button type="submit">Сохранить</button>
-            </div>
-          </div>
-
           <!-- ── Локальный агент ──────────────────────────────────────── -->
           <div class="settings-pane" data-pane="agent">
             <h2>Локальный агент</h2>
             <p class="pane-lead">Нужен, только если стендами <em>этой</em> машины будут управлять с другого компьютера.</p>
+            <p class="field-hint">Подключение ИИ-хоста по сети настраивается не здесь, а в разделе
+              <button type="button" class="link-btn" data-open-pane="mcp" data-scroll="mcp-net">«MCP-сервер», «Подключение по сети»</button>.</p>
             <div class="agent-state-row">
               <span>Состояние: <span id="agent-status">…</span></span>
               <button type="button" id="agent-start-btn">Запустить</button>
@@ -1491,17 +1538,19 @@
                 </button>
               </div>
               <div class="upd-detail" id="upd-mcp-detail" hidden></div>
+              <!-- где работает MCP: живые процессы по маркерам (не запущен / актуально / старая). -->
+              <div class="upd-meta" id="upd-mcp-runtime" hidden></div>
               <!-- предпросмотр «MCP A→B, диспетчер C→D» перед установкой
                    установщиком и строка «установщик выполняется». -->
               <div class="upd-meta" id="upd-installer-preview" hidden></div>
               <div class="upd-detail" id="upd-installer-detail" hidden></div>
               <div class="upd-restart" id="upd-restart-note" hidden>
-                <strong>Перезапустите Claude Desktop</strong><span id="upd-restart-detail">, чтобы начала работать новая версия: перезагрузка плагина MCP-сервер заново не поднимает.</span>
+                <strong id="upd-restart-title">Работает старая версия MCP</strong><span id="upd-restart-detail">: перезапустите хост, в котором он работает, или нажмите «Перезапустить MCP» в настройках.</span> <button type="button" class="link-btn" data-open-pane="mcp">Открыть «MCP-сервер»</button>
               </div>
               <!-- Вторая строка: подсказка о перезапуске. «Что нового» — кнопкой у версии
                    (правка владельца 02.10.2026), содержимое — модалка #whatsnew-overlay. -->
               <div class="upd-sub" id="upd-mcp-sub" hidden>
-                <span id="upd-mcp-restart-hint" hidden>после установки перезапустите Claude Desktop</span>
+                <span id="upd-mcp-restart-hint" hidden>после установки перезапустите ИИ-хост, если MCP в нём работает</span>
               </div>
             </div>
             <div class="upd-status">

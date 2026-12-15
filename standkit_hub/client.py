@@ -21,9 +21,12 @@ from __future__ import annotations
 
 import json
 import ssl
+import threading
+import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from typing import NoReturn, Optional
 
@@ -240,6 +243,27 @@ def _agent_request(
 STATUS_ALL_MAX_WORKERS = 8
 
 
+#: Как часто опрашивать удалённые стенды без агента (веб и через BPMkit Server), секунд. Их
+#: проба -- сетевой запрос на чужую машину; на каждом тике поллера она только шумит. Свежая
+#: проба по запросу -- ``FederatedClient.probe_now`` (кнопка «Обновить» в строке).
+REMOTE_PROBE_INTERVAL_SEC = 600.0
+
+#: name -> (monotonic-время пробы, StandStatus): последний результат удалённой пробы.
+_REMOTE_CACHE: dict = {}
+_REMOTE_LOCK = threading.Lock()
+
+
+def is_rare_probe(stand: Stand) -> bool:
+    """Стенд опрашивается редко: удалённый без агента (веб или через BPMkit Server)."""
+    return stand.effective_transport in (Transport.HTTP, Transport.SERVER)
+
+
+def clear_remote_cache() -> None:
+    """Сбросить кэш удалённых проб (тесты, смена реестра)."""
+    with _REMOTE_LOCK:
+        _REMOTE_CACHE.clear()
+
+
 def _raise_unsupported(stand: Stand, name: str) -> NoReturn:
     """
     Отказ по операции, которой у этого транспорта нет.
@@ -254,6 +278,11 @@ def _raise_unsupported(stand: Stand, name: str) -> NoReturn:
         raise NotImplementedError(
             f"стенд '{name}': без агента управление процессом недоступно "
             "(транспорт http — известен только веб-адрес стенда)"
+        )
+    if stand.effective_transport == Transport.SERVER:
+        raise NotImplementedError(
+            f"стенд '{name}': с ним работает BPMkit Server, управление процессом с этой "
+            "машины недоступно"
         )
     raise NotImplementedError(
         f"Транспорт {stand.transport.value!r} для стенда '{name}' пока не реализован (TODO)"
@@ -290,6 +319,10 @@ class FederatedClient:
         # процесса у такого стенда нет.
         if stand.effective_transport == Transport.HTTP:
             return health.check_stand(stand)
+
+        # Стенд BPMkit Server: локальных проб нет, проверяется только, отвечает ли сервер.
+        if stand.effective_transport == Transport.SERVER:
+            return health.check_server_stand(stand)
 
         if stand.effective_transport == Transport.AGENT:
             if not stand.agent_url or not stand.agent_secret_ref:
@@ -332,9 +365,51 @@ class FederatedClient:
             max_workers=min(STATUS_ALL_MAX_WORKERS, len(names)),
             thread_name_prefix="standkit-status",
         ) as pool:
-            futures = [(name, pool.submit(self._status_or_error, name)) for name in names]
+            futures = []
+            cached: dict = {}
+            for name in names:
+                hit = self._fresh_remote(name)
+                if hit is not None:
+                    cached[name] = hit
+                else:
+                    futures.append((name, pool.submit(self._status_or_error, name)))
 
-        return {name: future.result() for name, future in futures}
+        fresh = {name: future.result() for name, future in futures}
+        for name, status in fresh.items():
+            self._remember_remote(name, status)
+        return {name: cached.get(name) or fresh[name] for name in names}
+
+    # -- редкий опрос удалённых стендов без агента ---------------------------------------
+
+    def _rare(self, name: str) -> bool:
+        try:
+            return is_rare_probe(self.registry.get(name))
+        except Exception:  # noqa: BLE001 - нет записи -- обычный путь с ошибкой в статусе
+            return False
+
+    def _fresh_remote(self, name: str) -> Optional[StandStatus]:
+        """Последняя проба удалённого стенда, если она моложе REMOTE_PROBE_INTERVAL_SEC."""
+        if not self._rare(name):
+            return None
+        with _REMOTE_LOCK:
+            hit = _REMOTE_CACHE.get(name)
+        if hit and time.monotonic() - hit[0] < REMOTE_PROBE_INTERVAL_SEC:
+            return hit[1]
+        return None
+
+    def _remember_remote(self, name: str, status: StandStatus) -> None:
+        if not self._rare(name):
+            return
+        status.details["checked_at"] = datetime.now(timezone.utc).replace(
+            microsecond=0).isoformat().replace("+00:00", "Z")
+        with _REMOTE_LOCK:
+            _REMOTE_CACHE[name] = (time.monotonic(), status)
+
+    def probe_now(self, name: str) -> StandStatus:
+        """Свежая проба одного стенда мимо кэша (кнопка «Обновить» в строке)."""
+        status = self._status_or_error(name)
+        self._remember_remote(name, status)
+        return status
 
     def start(self, name: str) -> Optional[int]:
         """Запускает стенд. Возвращает pid, если транспорт его предоставляет (см. ``_dispatch_action``)."""
