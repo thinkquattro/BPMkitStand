@@ -24,6 +24,11 @@ CHANGELOG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file_
                          "docs", "CHANGELOG.md")
 FIRST_COVERED = (0, 12, 10)
 
+#: Выпуски, которые на PyPI не выходили: следующий PATCH поднят до выкладки (0.12.40 наружу
+#: не выходил, вместо него выходит 0.12.41). Ссылка на несуществующую страницу хуже
+#: отсутствия, поэтому такие версии перечислены здесь явно.
+NOT_ON_PYPI = {"0.12.40"}
+
 _HEADER = re.compile(r"^## \[(\d+\.\d+\.\d+)\]", re.MULTILINE)
 _LINK = re.compile(r"^\[(\d+\.\d+\.\d+)\]:\s*(\S+)\s*$", re.MULTILINE)
 
@@ -44,7 +49,7 @@ def _releases_requiring_link(headers):
     if not covered:
         return []
     newest = max(covered, key=_vt)
-    return [v for v in covered if v != newest]
+    return [v for v in covered if v != newest and v not in NOT_ON_PYPI]
 
 
 def test_every_release_since_first_covered_has_pypi_link():
