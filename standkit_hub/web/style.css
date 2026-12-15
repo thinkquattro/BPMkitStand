@@ -1319,14 +1319,14 @@ body.hub-offline .stands-table-wrap {
 }
 
 /* Ширины колонок (сумма = 100%); действия держат минимум под 4 кнопки. */
-.col-stand { width: 18%; }
+.col-stand { width: 15%; }
 .col-transport { width: 17%; }
-.col-process { width: 12%; }
-.col-http { width: 15%; }
-.col-db { width: 10%; }
-.col-redis { width: 9%; }
-/* Пять иконок (старт, стоп, рестарт, очистка Redis, «Изменить») — колонка шире прежней. */
-.col-actions { width: 19%; }
+/* «Состояние» вобрало бывшую колонку HTTP: фраза и строка «проверено N мин назад». */
+.col-process { width: 24%; }
+.col-db { width: 11%; }
+.col-redis { width: 7%; }
+/* До шести иконок (старт, стоп, рестарт, очистка Redis, «Изменить», «Обновить»). */
+.col-actions { width: 26%; }
 
 .stands-table th,
 .stands-table td {
@@ -3147,3 +3147,180 @@ button.help-menu-item {
 /* Подсказка «обновление — установщиком» прячется атрибутом hidden —
    правило выше (та же специфичность, но позже) иначе перебило бы .upd-sub[hidden]. */
 .upd-sub.upd-sub-inline[hidden] { display: none; }
+
+/* ── Рейка настроек: иконки, основные и второстепенные разделы ─────────── */
+.settings-rail button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.settings-rail .rail-ico {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.85;
+}
+.settings-rail button.rail-minor {
+  padding: 6px 18px 6px 30px;
+  font-size: 12px;
+  color: var(--bpmkit-muted);
+}
+.settings-rail button.rail-minor .rail-ico {
+  width: 14px;
+  height: 14px;
+}
+.settings-rail button.rail-minor.active {
+  color: var(--bpmkit-text);
+}
+.settings-rail-sep {
+  height: 1px;
+  margin: 8px 18px;
+  background: var(--bpmkit-border);
+}
+
+/* ── Чип MCP в шапке ─────────────────────────────────────────────────── */
+.mcp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--bpmkit-border);
+  border-radius: 17px;
+  background: var(--bpmkit-panel-bg);
+  color: var(--bpmkit-text);
+  font-size: 12.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.mcp-chip[hidden] { display: none; }
+.mcp-chip:hover { background: var(--bpmkit-row-hover); }
+.mcp-chip-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--bpmkit-skipped);
+}
+.mcp-chip.is-running .mcp-chip-dot { background: var(--bpmkit-ok); }
+.mcp-chip.is-stale .mcp-chip-dot { background: var(--bpmkit-unknown); }
+.mcp-chip.is-stale { border-color: color-mix(in srgb, var(--bpmkit-unknown) 55%, var(--bpmkit-border)); }
+.mcp-chip.is-not-running { color: var(--bpmkit-muted); }
+
+/* ── Раздел «MCP-сервер» ─────────────────────────────────────────────── */
+.mcp-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 14px;
+}
+.mcp-card {
+  padding: 12px 14px;
+  border: 1px solid var(--bpmkit-border);
+  border-radius: 8px;
+  background: var(--bpmkit-panel-bg);
+  min-width: 0;
+}
+.mcp-card-k { font-size: 12px; color: var(--bpmkit-muted); }
+.mcp-card-v { font-size: 16px; font-weight: 600; margin-top: 3px; overflow-wrap: anywhere; }
+.mcp-card-v.is-ok { color: var(--bpmkit-ok); }
+.mcp-card-v.is-warn { color: var(--bpmkit-unknown); }
+.mcp-card-v.is-muted { color: var(--bpmkit-muted); font-weight: 500; }
+.mcp-card-sub { font-size: 12px; color: var(--bpmkit-muted); margin-top: 3px; }
+.mcp-state-note {
+  padding: 9px 12px;
+  margin-bottom: 12px;
+  border-radius: 6px;
+  font-size: 13px;
+  border: 1px solid var(--bpmkit-border);
+}
+.mcp-state-note[hidden] { display: none; }
+.mcp-state-note.is-stale {
+  border-color: color-mix(in srgb, var(--bpmkit-unknown) 50%, var(--bpmkit-border));
+  background: color-mix(in srgb, var(--bpmkit-unknown) 10%, transparent);
+}
+.mcp-hosts-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 6px 0 6px;
+}
+.mcp-hosts-head h3 { margin: 0; font-size: 14px; }
+.mcp-hosts {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  margin-bottom: 8px;
+}
+.mcp-hosts th {
+  text-align: left;
+  font-weight: 500;
+  font-size: 12px;
+  color: var(--bpmkit-muted);
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--bpmkit-border);
+}
+.mcp-hosts td {
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--bpmkit-border);
+  vertical-align: middle;
+}
+.mcp-hosts td.mcp-host-copy { text-align: right; white-space: nowrap; }
+.mcp-hosts .muted, .mcp-hosts .mcp-no { color: var(--bpmkit-muted); }
+.mcp-hosts .mcp-yes { color: var(--bpmkit-ok); }
+.mcp-hosts .mcp-now-run { color: var(--bpmkit-ok); }
+.mcp-hosts .mcp-now-stale { color: var(--bpmkit-unknown); }
+.mcp-hosts .mcp-host-hint { display: block; font-size: 11.5px; color: var(--bpmkit-muted); }
+.mcp-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 4px; }
+.mcp-net {
+  margin-top: 22px;
+  padding-top: 14px;
+  border-top: 1px solid var(--bpmkit-border);
+}
+.mcp-net h3 { margin: 0 0 6px; font-size: 15px; }
+button.small { padding: 3px 10px; font-size: 12px; }
+
+/* ── Таблица стендов: «Расположение» и «Состояние» ─────────────────────── */
+.state-cell { display: inline-flex; flex-direction: column; gap: 1px; }
+.state-line { display: inline-flex; align-items: center; gap: 6px; }
+.state-dot {
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--bpmkit-skipped); flex: 0 0 auto;
+}
+.state-ok .state-dot { background: var(--bpmkit-ok); }
+.state-warn .state-dot { background: var(--bpmkit-unknown); }
+.state-down .state-dot { background: var(--bpmkit-down); }
+.state-sub { font-size: 11.5px; color: var(--bpmkit-muted); }
+.icon-btn-probe svg { width: 14px; height: 14px; }
+
+.stands-table td .state-cell { white-space: normal; line-height: 1.35; }
+.stands-table td .state-cell a.value-link { color: inherit; }
+.stands-table td .state-cell a.value-link:hover { color: var(--bpmkit-primary); }
+
+/* Кнопка-ссылка в тексте (раздел «MCP-сервер», «Локальный агент», окно «Обновления»). */
+.mcp-hosts .link-btn,
+#mcp-hosts-all-btn,
+.settings-pane .field-hint .link-btn,
+.upd-restart .link-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--bpmkit-primary);
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* «Подключение по сети»: поля настройки свёрнуты под «Подробнее». */
+.mcp-net-more { margin-top: 10px; }
+.mcp-net-more > summary {
+  cursor: pointer;
+  color: var(--bpmkit-primary);
+  font-size: 13px;
+  margin-bottom: 8px;
+}

@@ -81,6 +81,7 @@ from standkit_hub import diag_api
 from standkit_hub import installed_exe as _installed_exe
 from standkit_hub import license_api
 from standkit_hub import logs_browser
+from standkit_hub import mcp_overview as _mcp_overview
 from standkit_hub import pick_dialog
 from standkit_hub import redis_min
 from standkit_hub import security as _security
@@ -140,7 +141,7 @@ DEFAULT_HUB_PORT = 8770
 HUB_IDENTITY_HEADER = "X-Standkit-Hub"
 
 _STAND_ACTION_RE = re.compile(
-    r"^/api/stand/(?P<name>[^/]+)/(?P<action>status|logs|start|stop|restart|adopt|state|redis-clear)$"
+    r"^/api/stand/(?P<name>[^/]+)/(?P<action>status|logs|start|stop|restart|adopt|state|redis-clear|probe)$"
 )
 # Единственный оставшийся суб-путь "логов" — открытие папки логов в
 # проводнике ОС (POST). Просмотр отдельных файлов лога из UI убран (см.
@@ -857,6 +858,11 @@ def _stand_entry(name: str, stand: Stand, status) -> dict:
             if stand.effective_transport == Transport.HTTP
             else None
         ),
+        # Адрес BPMkit Server у стенда transport=server (колонка «Расположение»).
+        "server_url": (stand.server_url() if stand.transport == Transport.SERVER else None),
+        # Когда последний раз проверен удалённый стенд без агента (они опрашиваются редко,
+        # см. client.REMOTE_PROBE_INTERVAL_SEC); у прочих None.
+        "checked_at": ((status.details.get("checked_at") if status else None) or None),
         # Предупреждение по записи, которую диспетчер трактует не буквально
         # (legacy agent без agent_url → http). None — трактовка прямая.
         "transport_warning": stand.transport_warning,
@@ -2690,6 +2696,52 @@ def make_handler(
                 return
             self._send_json(200, {"ok": stopped})
 
+        # --- API: раздел настроек «MCP-сервер» ---
+
+        def _api_mcp_overview(self, parsed) -> None:
+            """``GET /api/mcp/overview`` -- живые процессы MCP, хосты и их конфиги (CLI
+            BPMkit ``setup detect-clients``), подключение по сети. ``?force=1`` -- мимо кэша."""
+            qs = parse_qs(parsed.query)
+            force = (qs.get("force") or ["0"])[0] == "1"
+            config = _load_config(config_path)
+            try:
+                remote = RemoteModeController(config).status()
+            except Exception:  # noqa: BLE001 - раздел не падает из-за удалённого режима
+                remote = {}
+            self._send_json(200, _mcp_overview.overview(config, force=force,
+                                                        remote_status=remote))
+
+        def _api_mcp_restart(self) -> None:
+            """``POST /api/mcp/restart`` -- завершить процессы MCP по живым маркерам."""
+            result = _mcp_overview.restart()
+            self._send_json(200 if result.get("ok") else 409, result)
+
+        def _api_remote_token_reveal(self) -> None:
+            """``POST /api/remote/token/reveal`` -- значение токена подключения по сети для
+            кнопки «Скопировать токен». Только мутационная авторизация (CSRF + локальный
+            Origin); значение не логируется."""
+            ok, value = _mcp_overview.reveal_token(_load_config(config_path))
+            if not ok:
+                self._send_json(400, {"error": value})
+                return
+            self._send_json(200, {"ok": True, "token": value})
+
+        def _api_stand_probe(self, name: str) -> None:
+            """``POST /api/stand/<имя>/probe`` -- свежая проба одного стенда мимо редкого
+            опроса удалённых (кнопка «Обновить» в строке)."""
+            config = _load_config(config_path)
+            try:
+                registry = _load_registry(config)
+                stand = registry.get(name)
+            except (RegistryError, KeyError) as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            status = FederatedClient(registry).probe_now(name)
+            poller = self._poller()
+            if poller is not None:
+                poller.poke()
+            self._send_json(200, _stand_entry(name, stand, status))
+
         # --- API: удалённый режим BPMkit (serve-http) ---
 
         def _remote_controller(self) -> RemoteModeController:
@@ -3817,6 +3869,11 @@ def make_handler(
                     return
                 self._api_remote_status()
                 return
+            if path == "/api/mcp/overview":
+                if not self._authorize_read():
+                    return
+                self._api_mcp_overview(parsed)
+                return
             if path == "/api/remote/logon-task":
                 if not self._authorize_read():
                     return
@@ -3981,6 +4038,16 @@ def make_handler(
                 if not self._authorize_mutation():
                     return
                 self._api_remote_token_generate()
+                return
+            if path == "/api/remote/token/reveal":
+                if not self._authorize_mutation():
+                    return
+                self._api_remote_token_reveal()
+                return
+            if path == "/api/mcp/restart":
+                if not self._authorize_mutation():
+                    return
+                self._api_mcp_restart()
                 return
             if path == "/api/remote/logon-task":
                 if not self._authorize_mutation():
@@ -4172,6 +4239,14 @@ def make_handler(
                     self._send_json(400, {"error": "invalid stand name"})
                     return
                 self._api_stand_redis_clear(m.group("name"))
+                return
+            if m and m.group("action") == "probe":
+                if not self._authorize_mutation():
+                    return
+                if not _security.validate_stand_name(m.group("name")):
+                    self._send_json(400, {"error": "invalid stand name"})
+                    return
+                self._api_stand_probe(m.group("name"))
                 return
 
             self._send_unknown_api_route()

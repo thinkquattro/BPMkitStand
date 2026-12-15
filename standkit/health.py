@@ -402,6 +402,40 @@ def redis_deep_check(stand: Stand) -> ProbeState:
     return ProbeState.SKIPPED
 
 
+#: Путь проверки BPMkit Server: отвечает без авторизации и без секретов.
+SERVER_HEALTH_PATH = "/healthz"
+
+
+def check_server_stand(stand: Stand) -> StandStatus:
+    """Проба стенда, с которым работает BPMkit Server (``transport=server``).
+
+    Процесс, БД и Redis такого стенда с этой машины не видны -- SKIPPED с причиной; HTTP --
+    отвечает ли сам сервер (``GET <server_url>/healthz``)."""
+    status = StandStatus(name=stand.name)
+    skipped = "стенд обслуживает BPMkit Server: проверяется только, отвечает ли сервер"
+    status.process = ProbeState.SKIPPED
+    status.db = ProbeState.SKIPPED
+    status.redis = ProbeState.SKIPPED
+    status.details["process_reason"] = skipped
+    status.details["redis_reason"] = skipped
+    base = stand.server_url()
+    if not base:
+        status.http = ProbeState.UNKNOWN
+        status.details["http_reason"] = "в реестре не задан адрес сервера (server_url)"
+        return status
+    url = f"{base}{SERVER_HEALTH_PATH}"
+    result = http_probe(url, verify=stand.verify_tls)
+    if result.ok:
+        status.http = ProbeState.OK
+        return status
+    text = result.reason or "сервер не ответил"
+    if result.hint:
+        text = f"{text}. {result.hint}"
+    status.http = ProbeState.DOWN
+    status.details["http_reason"] = f"{text} (URL: {_safe_url(url)})"
+    return status
+
+
 def check_stand(
     stand: Stand,
     *,
