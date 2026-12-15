@@ -190,7 +190,9 @@
     el.textContent = message;
     el.classList.add("toast-visible");
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove("toast-visible"), 4000);
+    // длинное уведомление («скопировано, вставьте туда-то») живёт дольше короткого.
+    const ms = Math.max(4000, Math.min(12000, String(message || "").length * 70));
+    toastTimer = setTimeout(() => el.classList.remove("toast-visible"), ms);
   }
 
   // Спиннер прямо на нажатой кнопке: действия канала ходят в сеть и занимают
@@ -3207,10 +3209,12 @@
     await apiSend("POST", "/api/settings", payload);
   }
 
-  async function copyText(text) {
+  // Правило кнопок копирования: подпись называет, ЧТО копируется, уведомление после
+  // нажатия говорит, КУДА это вставить (`done`).
+  async function copyText(text, done) {
     try {
       await navigator.clipboard.writeText(text);
-      toast("Скопировано");
+      toast(done || "Скопировано");
     } catch (e) {
       window.prompt("Скопируйте:", text);
     }
@@ -3264,10 +3268,16 @@
     });
     document.getElementById("mcpremote-copy-url-btn").addEventListener("click", () => {
       const urlEl = document.getElementById("mcpremote-url");
-      if (urlEl && urlEl.textContent) copyText(urlEl.textContent);
+      if (urlEl && urlEl.textContent) {
+        copyText(urlEl.textContent, "Скопирован адрес подключения. Вставьте его в поле адреса (URL) " +
+          "сервера MCP в настройках ИИ-хоста; токен хост передаёт заголовком Authorization: Bearer <токен>.");
+      }
     });
     document.getElementById("mcpremote-copy-token-hint-btn").addEventListener("click", () => {
-      if (remoteTokenHint) copyText(remoteTokenHint);
+      if (remoteTokenHint) {
+        copyText(remoteTokenHint, "Скопирована команда создания токена. Выполните её в своём " +
+          "терминале (PowerShell или cmd) на этой машине.");
+      }
     });
     const logonBtn = document.getElementById("mcpremote-logon-btn");
     if (logonBtn) {
@@ -4666,6 +4676,27 @@
     return `<span class="mcp-no" title="${escapeAttr(row.note || "")}">неизвестно<span class="mcp-host-hint">${escapeHtml(why)}</span></span>`;
   }
 
+  /** Короткое имя хоста и куда вставлять его блок: формат конфига по id хоста мастера. */
+  function hostBlockTarget(h) {
+    const short = String(h.label || h.id || "хост").split(/ \/ | \(/)[0].trim();
+    const path = h.config || "";
+    const file = path ? path : "файл конфига хоста (путь на этой машине не найден)";
+    if (h.id === "codex") {
+      return { short, what: "таблица [mcp_servers.BPMkit] (TOML)",
+        where: `${file}, отдельной таблицей [mcp_servers.BPMkit] в конец файла` };
+    }
+    if (h.id === "dsh") {
+      return { short, what: "элемент insert патча профиля (YAML)",
+        where: `${file}, в список элементов патча профиля` };
+    }
+    if (h.id === "vscode") {
+      return { short, what: "запись BPMkit для раздела servers (JSON)",
+        where: "файл, который открывает команда VS Code «MCP: Open User Configuration», в раздел servers" };
+    }
+    return { short, what: "запись BPMkit для раздела mcpServers (JSON)",
+      where: `${file}, в раздел mcpServers` };
+  }
+
   function renderMcpHosts(procs, installed) {
     const tbody = byId("mcp-hosts-tbody");
     if (!tbody) return;
@@ -4679,8 +4710,14 @@
     const rows = hosts.filter((h) =>
       mcpShowAllHosts || h.found || h.registered === true || byHost[h.id]);
     let html = rows.map((h) => {
+      const target = hostBlockTarget(h);
+      const tip = `Блок BPMkit для ${target.short}: ${target.what}, с путём к BPMkit.exe. ` +
+        `Куда вставить: ${target.where}` +
+        (h.registered === true
+          ? `. ${target.short} уже подключён: блок нужен для переноса на другую машину или восстановления записи.`
+          : ".");
       const copy = h.snippet_stdio
-        ? `<button type="button" class="secondary small" data-mcp-copy="${escapeAttr(h.id)}" data-kind="stdio" title="Фрагмент конфига этого хоста с путём к BPMkit.exe">Копировать</button>`
+        ? `<button type="button" class="secondary small" data-mcp-copy="${escapeAttr(h.id)}" title="${escapeAttr(tip)}">Блок для ${escapeHtml(target.short)}</button>`
         : "";
       return `<tr><td>${escapeHtml(h.label)}${h.found ? "" : '<span class="mcp-host-hint">не найден на машине</span>'}</td>` +
         `<td>${hostConnectedCell(h)}</td><td>${hostNowCell(byHost[h.id] || [], installed)}</td>` +
@@ -4704,7 +4741,9 @@
       btn.addEventListener("click", () => {
         const host = hosts.find((h) => h.id === btn.dataset.mcpCopy);
         if (!host) return;
-        copyText(host.snippet_stdio);
+        const target = hostBlockTarget(host);
+        copyText(host.snippet_stdio, `Скопировано: блок BPMkit для ${target.short}. ` +
+          `Вставьте в ${target.where}, и перезапустите ${target.short}.`);
       });
     });
   }
@@ -4734,19 +4773,27 @@
       const url = ((lastMcpOverview || {}).remote || {}).url ||
         (byId("mcpremote-url") || {}).textContent || "";
       copyText(JSON.stringify({ mcpServers: { BPMkit: {
-        type: "http", url: url.trim(), headers: { Authorization: "Bearer <токен>" } } } }, null, 2));
+        type: "http", url: url.trim(), headers: { Authorization: "Bearer <токен>" } } } }, null, 2),
+        "Скопирован блок BPMkit для подключения по сети (запись для раздела mcpServers). Токен в " +
+        "блоке заменён на <токен>: вставьте блок в раздел mcpServers конфига ИИ-хоста и замените " +
+        "<токен> значением кнопки «Скопировать токен».");
     });
+    const netToken = byId("mcp-copy-net-token-btn");
+    if (netToken) netToken.addEventListener("click", () => copyNetToken());
     const token = byId("mcp-copy-token-btn");
-    if (token) token.addEventListener("click", async () => {
-      const msg = byId("mcp-action-msg");
-      try {
-        const data = await apiSend("POST", "/api/remote/token/reveal");
-        await copyText(data.token || "");
-        if (msg) msg.textContent = "Токен скопирован в буфер обмена. Не пересылайте его в открытых каналах.";
-      } catch (e) {
-        if (msg) msg.textContent = describeApiError(e);
-      }
-    });
+    if (token) token.addEventListener("click", () => copyNetToken());
+  }
+
+  async function copyNetToken() {
+    const msg = byId("mcp-action-msg");
+    try {
+      const data = await apiSend("POST", "/api/remote/token/reveal");
+      await copyText(data.token || "", "Скопирован токен подключения по сети. Вставьте его вместо " +
+        "<токен> в блоке BPMkit конфига ИИ-хоста. Не пересылайте токен в открытых каналах.");
+    } catch (e) {
+      if (msg) msg.textContent = describeApiError(e);
+      toast(describeApiError(e));
+    }
   }
 
   function renderMcpRow(status) {
@@ -5600,7 +5647,8 @@
         const text = cmdEl ? cmdEl.textContent : "";
         try {
           await navigator.clipboard.writeText(text);
-          toast("Команда pip скопирована");
+          toast("Скопирована команда обновления диспетчера. Выполните её в терминале " +
+            "(PowerShell или cmd) и перезапустите диспетчер.");
         } catch (e) {
           toast("Не удалось скопировать — выделите текст вручную");
         }
@@ -6364,7 +6412,8 @@
       toast("Для этой причины готового текста для ИТ нет — пришлите издателю диагностику.");
       return;
     }
-    await copyText(text);
+    await copyText(text, "Скопирован текст для ИТ-службы. Вставьте его в письмо или заявку " +
+      "в вашу ИТ-службу.");
   }
 
   /** «Повторить активацию»: фоновая попытка мимо часового интервала MCP. Кнопка не

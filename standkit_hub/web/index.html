@@ -193,7 +193,7 @@
     <span><strong id="license-banner-warn-title">Лицензия истекает через 7 дней</strong><span id="license-banner-warn-text"></span></span>
     <span class="license-banner-actions">
       <button type="button" class="license-banner-open" data-lic-action="probe" hidden>Проверить связь</button>
-      <button type="button" class="license-banner-open" data-lic-action="it-text" hidden>Текст для ИТ</button>
+      <button type="button" class="license-banner-open" data-lic-action="it-text" hidden>Скопировать текст для ИТ</button>
       <button type="button" class="license-banner-open" data-lic-action="retry" hidden>Повторить активацию</button>
       <button type="button" class="license-banner-open" data-open-license>Открыть лицензию</button>
     </span>
@@ -202,7 +202,7 @@
     <span><strong id="license-banner-crit-title">Срок лицензии истёк</strong><span id="license-banner-crit-text"></span></span>
     <span class="license-banner-actions">
       <button type="button" class="license-banner-open" data-lic-action="probe" hidden>Проверить связь</button>
-      <button type="button" class="license-banner-open" data-lic-action="it-text" hidden>Текст для ИТ</button>
+      <button type="button" class="license-banner-open" data-lic-action="it-text" hidden>Скопировать текст для ИТ</button>
       <button type="button" class="license-banner-open" data-lic-action="retry" hidden>Повторить активацию</button>
       <button type="button" class="license-banner-open" data-open-license>Открыть лицензию</button>
     </span>
@@ -946,8 +946,11 @@
             </div>
             <div class="agent-state-row" id="mcpremote-url-row">
               <span>Адрес подключения: <code id="mcpremote-url">…</code></span>
-              <button type="button" id="mcpremote-copy-url-btn" class="secondary">Копировать</button>
-              <button type="button" id="mcp-copy-net-snippet-btn" class="secondary" title="Фрагмент конфига хоста: адрес и &lt;токен&gt; вместо токена">Копировать конфиг</button>
+              <button type="button" id="mcpremote-copy-url-btn" class="secondary" title="Адрес для поля URL сервера MCP в настройках ИИ-хоста">Скопировать адрес</button>
+              </div>
+            <div class="agent-state-row">
+              <button type="button" id="mcp-copy-net-snippet-btn" class="secondary" title="Запись BPMkit для раздела mcpServers конфига ИИ-хоста: адрес и заголовок с &lt;токен&gt; вместо токена">Скопировать блок для хоста</button>
+              <button type="button" id="mcp-copy-net-token-btn" class="secondary" title="Значение токена: вставить вместо &lt;токен&gt; в блоке">Скопировать токен</button>
             </div>
             <details class="mcp-net-more">
               <summary>Подробнее</summary>
@@ -974,11 +977,11 @@
               </label>
               <div class="agent-state-row">
                 <span>Создать токен: <code id="mcpremote-token-hint">BPMkit.exe setup remote-token --generate --show</code></span>
-                <button type="button" id="mcpremote-copy-token-hint-btn" class="secondary">Копировать команду</button>
+                <button type="button" id="mcpremote-copy-token-hint-btn" class="secondary" title="Команда для терминала на этой машине">Скопировать команду создания токена</button>
                 <button type="button" id="mcpremote-generate-token-btn" class="secondary">Сгенерировать токен</button>
               </div>
               <small class="field-hint" id="mcpremote-token-msg" role="status"></small>
-              <small class="field-hint">Значение токена копирует кнопка «Скопировать токен подключения по сети» выше.</small>
+              <small class="field-hint">Значение токена копирует кнопка «Скопировать токен».</small>
               <label class="checkbox-label">
                 <input type="checkbox" name="remote_allow_query_token" />
                 Принимать токен и в адресе (<code>?token=…</code>)
