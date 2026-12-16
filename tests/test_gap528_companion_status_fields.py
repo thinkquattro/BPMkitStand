@@ -75,7 +75,9 @@ def test_releases_update_available_true_when_known_latest_is_newer(tmp_path):
 def test_releases_update_available_true_when_staged_regardless_of_known_latest(tmp_path):
     state = CompanionState(tmp_path / "companion-state.json")
     state.releases["current"] = {"version": "1.1.224"}
-    state.releases["staged"] = {"version": "1.1.224"}
+    # подготовленная версия НОВЕЕ установленной; та же или старше — уже не «доступна»
+    # (клиент 08.12.2026: 1.5.123, поставленная установщиком, предлагалась снова)
+    state.releases["staged"] = {"version": "1.1.230"}
     state.releases["known_latest"] = None
 
     releases = state.summary()["releases"]

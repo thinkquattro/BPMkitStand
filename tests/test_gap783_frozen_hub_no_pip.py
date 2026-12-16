@@ -36,6 +36,11 @@ FUNCS = (
     "hubIsFrozen",
     "hubVersionLabel",
     "renderHubRow",
+    # renderHubRow зовёт хелпер оверлея самообновления (клиент 08.12.2026)
+    "hubSelfUpdateWaiting",
+    "parseVersion",
+    "compareVersions",
+    "isNewerVersion",
     "renderSelfVersionRow",
     "updatesFooterText",
 )

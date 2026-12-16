@@ -38,6 +38,10 @@ class Transport(str, Enum):
     # обещание было ложным: запись создавалась, а диспетчер падал на ней в
     # NotImplementedError и показывал «агент · unknown».
     HTTP = "http"
+    # Стенд, с которым работает BPMkit Server: в реестре адрес сервера (``server_url``) и имя
+    # стенда на нём (``server_stand``). Локальных проб и управления процессом нет; проверяется
+    # только, отвечает ли сервер. До этого значения запись читалась как локальная.
+    SERVER = "server"
     # Задел на будущее — схема допускает значения, реализации пока нет.
     SSH = "ssh"
     WINRM = "winrm"
@@ -226,6 +230,17 @@ class Stand:
         result.update(self.extra)
         return result
 
+    def server_url(self) -> Optional[str]:
+        """Базовый адрес BPMkit Server стенда (``transport=server``) без хвостового «/» либо
+        ``None``. Поле записи живёт в ``extra``."""
+        raw = str(self.extra.get("server_url") or "").strip()
+        if not raw:
+            return None
+        parts = urlsplit(raw)
+        if (parts.scheme or "").lower() not in ("http", "https") or not parts.netloc:
+            return None
+        return f"{parts.scheme.lower()}://{parts.netloc}{parts.path.rstrip('/')}"
+
     def web_url(self) -> Optional[str]:
         """Адрес веб-приложения стенда без хвостового «/» либо ``None``.
 
@@ -235,6 +250,9 @@ class Stand:
         «по схеме» (443/80), а не «адреса нет». Локальный стенд — как раньше:
         ``stand_scheme://stand_host:stand_port``, без порта адреса нет.
         """
+        if self.transport == Transport.SERVER:
+            # Адрес самого стенда знает сервер, диспетчер -- только адрес сервера.
+            return None
         is_http = self.effective_transport == Transport.HTTP
         if is_http:
             raw = str(self.extra.get("stand_url") or "").strip()
