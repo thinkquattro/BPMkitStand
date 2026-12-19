@@ -7,10 +7,15 @@
 2. таймаут ожидания -> `RC_WAIT_TIMEOUT`, target не тронут;
 3. успешный путь: бэкап `target.old`, подмена `target` содержимым помощника, запуск
    `target` через `spawn_hidden` (не голый `subprocess.Popen` — GAP-138);
-4. `ERROR_ACCESS_DENIED` (winerror=5) при подмене -> `RC_ELEVATION_REQUIRED`, без UAC.
+4. `ERROR_ACCESS_DENIED` (winerror=5) при подмене -> `RC_ELEVATION_REQUIRED`, без UAC,
+   а если права есть, но файл держит другой процесс, -> `RC_FILE_BUSY`.
 """
 from __future__ import annotations
 
+import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -102,7 +107,14 @@ def test_run_self_update_helper_wait_timeout_does_not_touch_target(tmp_path, mon
     assert spawned["called"] is False
 
 
-def test_run_self_update_helper_elevation_required(tmp_path, monkeypatch):
+@pytest.mark.parametrize("open_code,expected_rc,expected_reason", [
+    (5, self_update.RC_ELEVATION_REQUIRED, "нет прав администратора на запись в файл диспетчера"),
+    (32, self_update.RC_FILE_BUSY, self_update.RC_REASONS[self_update.RC_FILE_BUSY]),
+    (0, self_update.RC_FILE_BUSY, self_update.RC_REASONS[self_update.RC_FILE_BUSY]),
+    (None, self_update.RC_ELEVATION_REQUIRED, self_update.REASON_DENIED_UNCLEAR),
+])
+def test_run_self_update_helper_access_denied(tmp_path, monkeypatch, open_code,
+                                              expected_rc, expected_reason):
     target = tmp_path / "bpmkit-hub.exe"
     target.write_bytes(b"OLD VERSION")
     helper_src = tmp_path / "bpmkit-hub-new.exe"
@@ -116,14 +128,22 @@ def test_run_self_update_helper_elevation_required(tmp_path, monkeypatch):
         raise err
 
     monkeypatch.setattr(self_update, "_replace_with_retry", _denied)
+    monkeypatch.setattr(self_update, "_open_for_replace", lambda path: open_code)
+    result_file = tmp_path / "result.json"
     spawned = {"called": False}
-    monkeypatch.setattr(self_update, "spawn_hidden",
-                        lambda *a, **k: spawned.__setitem__("called", True))
+
+    def _spawn(*a, **k):
+        # Исход записан ДО запуска прежней версии: она сразу отдаёт его окну.
+        spawned["called"] = result_file.is_file()
+
+    monkeypatch.setattr(self_update, "spawn_hidden", _spawn)
 
     rc = self_update.run_self_update_helper(target=str(target), wait_pid=4242,
-                                            self_path=str(helper_src))
+                                            self_path=str(helper_src),
+                                            result_file=str(result_file))
 
-    assert rc == self_update.RC_ELEVATION_REQUIRED
+    assert rc == expected_rc
+    assert json.loads(result_file.read_text(encoding="utf-8"))["reason"] == expected_reason
     assert target.read_bytes() == b"OLD VERSION"
     # Старый диспетчер уже вышел — помощник обязан поднять прежнюю версию.
     assert spawned["called"] is True
@@ -164,3 +184,32 @@ def test_replace_with_retry_raises_after_exhausting_attempts(tmp_path, monkeypat
     with pytest.raises(OSError):
         self_update._replace_with_retry(src, dst, attempts=3, pause=0.0, sleep=lambda s: None)
     assert dst.read_bytes() == b"OLD"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="совместный доступ к файлам — Windows")
+def test_helper_process_reports_busy_target_and_writes_utf8_log(tmp_path):
+    """Живой процесс помощника, файл диспетчера держит другой процесс, вывод — в cp1252."""
+    target = tmp_path / "hub" / "BPMkit-hub.exe"
+    target.parent.mkdir()
+    target.write_bytes(b"OLD VERSION")
+    result_file = tmp_path / "result.json"
+    log = tmp_path / "hub_self_update.log"
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()
+    env = dict(os.environ, PYTHONIOENCODING="cp1252", LOCALAPPDATA=str(tmp_path / "local"),
+               APPDATA=str(tmp_path / "roaming"))
+    # open() Python не разрешает чужое удаление/замену — ровно как посторонний процесс.
+    with open(target, "rb"), open(log, "wb") as out:
+        rc = subprocess.run(
+            [sys.executable, "-m", "standkit_hub", "--apply-self-update",
+             "--target", str(target), "--wait-pid", str(gone.pid),
+             "--result-file", str(result_file)],
+            stdout=out, stderr=subprocess.STDOUT, env=env, timeout=120,
+            cwd=Path(__file__).resolve().parent.parent).returncode
+
+    text = log.read_bytes().decode("utf-8")
+    assert rc == self_update.RC_FILE_BUSY, text
+    assert json.loads(result_file.read_text(encoding="utf-8"))["rc"] == self_update.RC_FILE_BUSY
+    assert "файл диспетчера занят другой программой" in text
+    assert "?????" not in text
+    assert target.read_bytes() == b"OLD VERSION"

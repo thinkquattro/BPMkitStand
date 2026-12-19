@@ -389,6 +389,20 @@ def _safe_console_streams() -> None:
             pass
 
 
+def _utf8_helper_streams() -> None:
+    """Вывод помощника самообновления — в UTF-8: он перенаправлен в
+    `hub_self_update.log`, на который окно «Обновления» ссылается как на журнал.
+    В кодировке системы (cp1252 на англ. Windows) кириллица превращалась в «?»."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
 def _hand_over_to_installed_exe(args) -> int:
     exe = _installed_exe.find_installed_hub_exe()
     if not exe:
@@ -552,6 +566,9 @@ def main(argv: list[str] | None = None) -> int:
     # (файл исхода операции с правами). Помощник самообновления пишет в него же
     # свой исход {rc, reason, at} — см. self_update.run_self_update_helper.
     args = parser.parse_args(argv)
+
+    if args.apply_self_update:
+        _utf8_helper_streams()
 
     # Лог поднимаем ПЕРВЫМ делом после разбора аргументов — до mutex/bind/
     # state и до любой ветки, которая может завершиться отказом: инцидент
