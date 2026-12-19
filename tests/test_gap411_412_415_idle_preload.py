@@ -377,6 +377,10 @@ LAZY_IMPORT_ALLOWLIST = {
     "standkit_hub/__main__.py:main -> standkit_hub.self_update":
         "тот же одноразовый режим «выполнить и выйти» (--apply-self-update, "
         "GAP-523) до всякого bind/mutex — помощник самообновления диспетчера",
+    "standkit_hub/mcp_overview.py:processes -> standkit_companion.mcp_runtime":
+        "редакция без канала обновлений -- штатная поставка: без пакета процессы MCP не видны",
+    "standkit_hub/mcp_overview.py:restart -> standkit_companion.mcp_runtime":
+        "редакция без канала обновлений -- штатная поставка (как processes выше)",
     "standkit_hub/server.py:make_handler._api_hub_open_folder -> standkit_companion.skills_channel":
         "редакция без канала обновлений — штатная поставка (тот же случай, "
         "что у _is_companion_error чуть выше)",

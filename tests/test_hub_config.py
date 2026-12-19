@@ -461,3 +461,22 @@ class TestUpdateMode:
         assert sync_legacy_releases_toggle(
             auto, {"update_mode": "notify", "releases": {"enabled": False}}
         ).get("update_mode") == "auto", "присланный режим главнее флажка — его ставит merge"
+
+
+def test_settings_save_keeps_mcp_owned_companion_keys(tmp_path):
+    """Ключ, который пишет MCP (`companion.update_ring_auto`: кольцо назначено по лицензии),
+    переживает сохранение настроек диспетчером: незнакомые ключи секции лежат в `extra`."""
+    from standkit_hub.server import (merge_companion_section, strip_ui_hidden_companion,
+                                     strip_ui_readonly_companion)
+    path = tmp_path / "standkit-hub.json"
+    path.write_text(json.dumps({"companion": {"update_ring": "early", "update_ring_auto": True,
+                                              "update_mode": "auto"}}), encoding="utf-8")
+    current = HubConfig.load(path)
+    data = current.to_dict()
+    data["companion"] = merge_companion_section(
+        current.companion.to_dict(),
+        strip_ui_readonly_companion(strip_ui_hidden_companion({"update_mode": "notify"})))
+    HubConfig.from_dict(data).save(path)
+    saved = json.loads(path.read_text(encoding="utf-8"))["companion"]
+    assert saved["update_ring_auto"] is True and saved["update_ring"] == "early"
+    assert saved["update_mode"] == "notify"
