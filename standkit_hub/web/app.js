@@ -3525,14 +3525,30 @@
     if (!rolloutPausedFor(status, version)) return true;
     return styledConfirm(
       "Раскатка приостановлена",
-      `Издатель приостановил раскатку версии ${version || "обновления"} — возможно, в ней ` +
-        "найдена проблема. Автоматически она не ставится. Установить всё равно?",
-      "Установить всё равно"
+      "Издатель приостановил эту версию: возможна проблема. Установить?",
+      "Установить всё равно",
+      `Раскатка версии ${version || "обновления"} приостановлена; автоматически она не ставится.`
     );
   }
 
+  /** Что нажать после неудачной автоматики — по тем кнопкам, что сейчас есть в окне. */
+  function autoEventNextStep(status, event) {
+    const rel = releasesBlock(status);
+    if (event && event.kind === "rolled_back" &&
+        (rel.auto_blocked_versions || rel.bad_versions || []).indexOf(event.from) >= 0) {
+      return "для повтора нажмите «Разрешить снова»";
+    }
+    if (event && event.kind === "install_failed") {
+      const view = mcpUpdateView(status);
+      if (pendingInstaller(status) || view.install) return "нажмите «Установить»";
+      if (rel.update_available && rel.requires_installer) return "нажмите «Скачать установщик»";
+      if (view.stage) return `нажмите «${view.stageLabel}»`;
+    }
+    return "нажмите «Проверить обновления»";
+  }
+
   /** Последнее событие автоматики одной строкой (или пусто). */
-  function describeAutoEvent(event, current) {
+  function describeAutoEvent(event, current, next) {
     if (!event || !event.kind) return "";
     const when = event.at ? ` ${describeMoment(event.at)}` : "";
     const from = event.from || "прежней";
@@ -3543,8 +3559,8 @@
       return `Последняя автоматическая установка: версия ${to} (была ${from})${when}; сейчас установлена ${current}`;
     }
     if (event.kind === "applied") return `Автоматически установлена версия ${to} (была ${from})${when}`;
-    if (event.kind === "rolled_back") return `Версия ${from} не запустилась и откачена до ${to}${when}`;
-    if (event.kind === "install_failed") return `Автоматическая установка версии ${to} не удалась${when}`;
+    if (event.kind === "rolled_back") return `Версия ${from} не запустилась и откачена до ${to}${when} — ${next || "нажмите «Проверить обновления»"}`;
+    if (event.kind === "install_failed") return `Автоматическая установка версии ${to} не удалась${when} — ${next || "нажмите «Проверить обновления»"}`;
     if (event.kind === "rollback_failed") return `Версия ${from} не запустилась, откатить её не удалось — переустановите BPMkit`;
     if (event.kind === "install_unverified") return `Автоматическую установку версии ${to} не удалось подтвердить${when} — проверьте установку BPMkit`;
     if (event.kind === "install_deferred") return `Установка версии ${to} отложена${when}: файл MCP-сервера был занят`;
@@ -3608,7 +3624,8 @@
     }
     const eventEl = byId("upd-auto-event");
     if (eventEl) {
-      const text = describeAutoEvent(rel.last_auto_event, rel.current_version);
+      const text = describeAutoEvent(rel.last_auto_event, rel.current_version,
+        autoEventNextStep(status, rel.last_auto_event));
       eventEl.hidden = !text;
       eventEl.textContent = text;
       eventEl.title = (rel.last_auto_event || {}).kind === "elevation_required"
@@ -4221,8 +4238,9 @@
     errorEl.textContent = "";
     const confirmed = await styledConfirm(
       "Обновить диспетчер",
-      "Диспетчер завершится и перезапустится новой версией; запущенные стенды продолжат работать. Продолжить?",
-      "Обновить"
+      "Диспетчер перезапустится, стенды продолжат работать. Обновить?",
+      "Обновить",
+      "Диспетчер завершится и перезапустится новой версией; запущенные стенды продолжат работать."
     );
     if (!confirmed) return;
     companionBusy = true;
@@ -4287,9 +4305,9 @@
     if (!(await confirmPausedInstall(status, staged.version))) return;
     const confirmed = await styledConfirm(
       "Установить обновление",
-      `${installerPreviewText(status, staged)} ${INSTALL_CLOSE_APPS_NOTE}`,
+      INSTALL_CLOSE_APPS_NOTE,
       "Установить",
-      INSTALL_CLOSE_APPS_DETAILS
+      `${installerPreviewText(status, staged)} ${INSTALL_CLOSE_APPS_DETAILS}`
     );
     if (!confirmed) return;
     companionBusy = true;
@@ -5059,7 +5077,7 @@
     const note = byId("upd-restart-note");
     note.hidden = !rel.restart_required;
     if (rel.restart_required) {
-      byId("upd-restart-title").textContent = "Работает старая версия MCP";
+      byId("upd-restart-title").textContent = "MCP устарел";
       const restartDetail = byId("upd-restart-detail");
       restartDetail.textContent = ": перезапустите ИИ-хост.";
       restartDetail.title = (view2.state === "stale" ? `${view2.staleText}. ` : "") +
