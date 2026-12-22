@@ -654,7 +654,8 @@ def test_api_elevation_requires_auth(tmp_path):
         status, data = _request(f"{base}/api/hub/elevation", token=token)
         assert status == 200
         assert data["supported"] is (sys.platform == "win32")
-        assert set(data) == {"supported", "elevated", "can_restart", "reason", "user", "restart"}
+        assert set(data) == {"supported", "elevated", "can_restart", "reason", "user", "restart",
+                             "install_needs_admin"}
         # Перезапуск не запрашивался — состояния нет.
         assert data["restart"] is None
     finally:
