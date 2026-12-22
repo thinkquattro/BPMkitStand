@@ -1617,6 +1617,36 @@ class TestConcurrentAutoUpdateAndVerification:
         assert autoupdate.repair_target(state) == "1.3.20"
         assert state.releases["last_auto_event"]["kind"] == "install_partial"
 
+    def test_repair_after_abort_between_exe_and_manifest(self, env, monkeypatch, tmp_path):
+        """Обрыв после замены exe, но до manifest.json: повтор установщика доводит поставку до
+        конца, и совпадение exe с файлом ДО повтора — не «exe не заменён»: его сумма равна
+        сумме релиза."""
+        state, ctx, binary, _m = env
+        _pending(state, binary)
+        state.releases["auto"].update(expected_sha256=_sha(NEW_EXE),
+                                      previous_sha256=_sha(OLD_EXE), verified_at=None)
+        binary.write_bytes(NEW_EXE)
+        log = tmp_path / "installer_setup.log"
+        log.write_bytes(b"2026-10-24 13:01:21.600   BPMKIT_PARTIAL: aborted_mid_copy\r\n")
+        _launched_finished(state, log)
+        assert autoupdate.reconcile_pending(state, now=NOW)["kind"] == "install_partial"
+
+        calls = _Calls()
+        _stub_channel(monkeypatch, calls)
+        payload = _run(state, ctx, check=_check(sha256=_sha(NEW_EXE)))
+        assert (payload["decision"], calls.log[-1][0]) == ("applied", "apply_installer")
+        assert state.releases["auto"]["previous_sha256"] == _sha(NEW_EXE)
+        (binary.parent.parent / "manifest.json").write_text(
+            json.dumps({"version": "1.3.20"}), encoding="utf-8")
+        binary.with_name(binary.name + ".sha256").write_text(
+            f"{_sha(NEW_EXE)}  BPMkit.exe\n", encoding="utf-8")
+        log.write_bytes(b"Installation process succeeded.\r\n")
+        _launched_finished(state, log)
+
+        assert autoupdate.reconcile_pending(state, now=NOW)["kind"] == "installed"
+        assert state.releases["auto_repair"] is None
+        assert state.releases["auto_failures"] == {"1.3.20": 1}, "неудача только у обрыва"
+
     def test_installer_exe_busy_deferred_marker(self, env, tmp_path):
         """Установщик не дождался освобождения exe и отказал ДО копирования — отложено."""
         state, _ctx, binary, _m = env

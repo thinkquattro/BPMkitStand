@@ -684,8 +684,10 @@ def verify_delivery(binary, version, *, expected_sha256=None, previous_sha256=No
     * `exe_unreadable` — `bpmkit.exe` нет или он не читается;
     * `exe_sha256` — сумма exe не равна сумме релиза этой версии (`expected_sha256`, когда
       она известна по проверке релиза);
-    * `exe_not_replaced` — сумма exe равна сумме файла ДО установки (`previous_sha256`), а
-      версия менялась: установщик положил `manifest.json` новой версии, а exe не заменил;
+    * `exe_not_replaced` — сумма релиза не известна, а сумма exe равна сумме файла ДО установки
+      (`previous_sha256`), хотя версия менялась: установщик положил `manifest.json` новой
+      версии, а exe не заменил. При известной сумме релиза решает только она: после обрыва
+      между exe и `manifest.json` повтор застаёт exe уже новым, и это не ошибка;
     * `sidecar` — эталон `<exe>.sha256` есть, а с фактической суммой exe не сходится.
 
     Возвращает `{ok, manifest, exe_sha256, sidecar_sha256, problems, detail}`; сама ничего не
@@ -715,7 +717,7 @@ def verify_delivery(binary, version, *, expected_sha256=None, previous_sha256=No
         problems.append("exe_sha256")
         notes.append(f"{path.name} не от версии {version} (sha256 …{actual[-8:]}, "
                      f"ожидался …{expected[-8:]})")
-    if (actual and previous and actual == previous and "exe_sha256" not in problems
+    if (actual and previous and actual == previous and not expected
             and not _same_version(previous_version, version)):
         problems.append("exe_not_replaced")
         notes.append(f"{path.name} остался прежним (версии {previous_version or '—'})")
