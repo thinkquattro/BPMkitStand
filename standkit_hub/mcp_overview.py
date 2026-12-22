@@ -28,13 +28,14 @@ __all__ = ["hosts", "processes", "overview", "restart", "reveal_token", "invalid
 
 #: Сколько живёт ответ detect-clients, секунд.
 _HOSTS_TTL_S = 60.0
-#: Таймаут запуска CLI для списка хостов.
-_HOSTS_TIMEOUT_S = 45.0
-#: Таймаут чтения токена.
-_TOKEN_TIMEOUT_S = 20.0
+#: Таймаут запуска CLI для списка хостов (холодный старт под нагрузкой -- больше минуты).
+_HOSTS_TIMEOUT_S = 120.0
+#: Таймаут чтения токена (кнопка «Скопировать токен»).
+_TOKEN_TIMEOUT_S = 120.0
 
 _CACHE: dict = {}
 _LOCK = threading.Lock()
+_RUN_LOCK = threading.Lock()
 
 
 def invalidate() -> None:
@@ -73,12 +74,17 @@ def hosts(config: HubConfig, *, runner: Optional[Callable] = None, force: bool =
                 "error": "Не найден BPMkit.exe: укажите путь в Настройки, «Основные», «CLI BPMkit»."}
     url = connection_url(config)
     key = (tuple(cli), url)
-    now = time.monotonic()
-    with _LOCK:
-        hit = _CACHE.get(key)
-    if hit and not force and now - hit[0] < _HOSTS_TTL_S:
-        return hit[1]
-    run = runner or default_cli_runner
+    asked = time.monotonic()
+    # Один процесс CLI за раз: второй запрос дожидается первого и берёт его ответ.
+    with _RUN_LOCK:
+        with _LOCK:
+            hit = _CACHE.get(key)
+        if hit and (hit[0] >= asked or (not force and time.monotonic() - hit[0] < _HOSTS_TTL_S)):
+            return hit[1]
+        return _hosts_from_cli(cli, url, key, runner or default_cli_runner)
+
+
+def _hosts_from_cli(cli: list, url: str, key: tuple, run: Callable) -> dict:
     try:
         rc, out, err = run(list(cli) + ["setup", "detect-clients", "--snippets",
                                         "--remote-url", url], None, _HOSTS_TIMEOUT_S)
@@ -99,7 +105,7 @@ def hosts(config: HubConfig, *, runner: Optional[Callable] = None, force: bool =
     result = {"ok": True, "clients": [_client_row(c) for c in data["clients"]
                                        if isinstance(c, dict)], "error": None}
     with _LOCK:
-        _CACHE[key] = (now, result)
+        _CACHE[key] = (time.monotonic(), result)   # срок -- от конца, а не от начала запуска
     return result
 
 
@@ -147,6 +153,7 @@ def overview(config: HubConfig, *, force: bool = False, runner: Optional[Callabl
             "url": connection_url(config),
             "running": bool((remote_status or {}).get("running")),
             "token_present": (remote_status or {}).get("token_present"),
+            "token_state": (remote_status or {}).get("token_state"),
             "token_ref": str(config.remote_token_ref or ""),
         },
     }
@@ -190,6 +197,8 @@ def reveal_token(config: HubConfig, *, runner: Optional[Callable] = None) -> tup
     except Exception as exc:  # noqa: BLE001
         return False, f"CLI BPMkit не ответил: {exc}"
     lines = [line.strip() for line in (out or "").splitlines() if line.strip()]
+    if rc == -1:
+        return False, f"Токен прочитать не удалось: {(_err or '').strip() or 'CLI BPMkit не ответил'}"
     if rc != 0 or not lines:
         return False, ("Токен подключения по сети не задан: создайте его в подразделе "
                        "«Подключение по сети».")

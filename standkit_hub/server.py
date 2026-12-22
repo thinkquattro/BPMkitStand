@@ -104,7 +104,7 @@ from standkit_hub import stand_probe
 from standkit_hub import self_version as _self_version
 from standkit_hub.agent_control import AgentControlError, AgentController
 from standkit_hub.logon_task import LogonTaskController, LogonTaskError
-from standkit_hub.remote_mode import RemoteModeController, RemoteModeError
+from standkit_hub.remote_mode import TOKEN_PRESENT, RemoteModeController, RemoteModeError
 from standkit_hub import elevation as _elevation
 from standkit_hub import instance as _instance
 from standkit_hub.client import FederatedClient, RemoteCallError
@@ -2707,7 +2707,8 @@ def make_handler(
             if remote is not None:
                 # токен удалённого режима читает serve-http из хранилища BPMkit --
                 # статус спрашиваем у него (через CLI), а не у хранилища standkit.
-                self._send_json(200, {"ref": ref, "has_secret": remote.token_present()})
+                state = remote.token_state()
+                self._send_json(200, {"ref": ref, "has_secret": state == TOKEN_PRESENT, "state": state})
                 return
             self._send_json(200, {"ref": ref, "has_secret": has_secret(ref)})
 
