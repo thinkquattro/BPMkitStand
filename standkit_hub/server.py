@@ -64,6 +64,7 @@ import secrets
 import sys
 import threading
 import time
+from dataclasses import replace
 from datetime import timezone
 from email.utils import formatdate, parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -78,7 +79,14 @@ from standkit import platform as _platform
 from standkit.adopt import parse_tasklist_csv as _parse_tasklist_csv
 from standkit.hosting import HostingError, IisElevationError
 from standkit.lifecycle import AdoptionRequired, AdoptionUnavailable, LifecycleError
-from standkit.models import HostKind, ProbeState, Stand, Transport
+from standkit.models import (
+    SERVER_FOREIGN_FIELDS,
+    HostKind,
+    ProbeState,
+    Stand,
+    Transport,
+    normalize_server_url,
+)
 from standkit.registry import Registry, RegistryError, default_registry_path
 from standkit.secrets import SecretError, delete_secret, has_secret, set_secret
 from standkit.tempfiles import create_exclusive
@@ -100,7 +108,7 @@ from standkit_hub.remote_mode import RemoteModeController, RemoteModeError
 from standkit_hub import elevation as _elevation
 from standkit_hub import instance as _instance
 from standkit_hub.client import FederatedClient, RemoteCallError
-from standkit_hub.config import (UPDATE_MODES, HubConfig, normalize_idle_shutdown_min,
+from standkit_hub.config import (DEFAULT_REMOTE_TOKEN_REF, UPDATE_MODES, HubConfig, normalize_idle_shutdown_min,
                                  normalize_update_mode, sync_legacy_releases_toggle)
 from standkit_hub.hub_logging import logger as _hub_logger
 from standkit_hub.mutex import release_hub_mutex
@@ -302,6 +310,11 @@ _REGISTER_ALLOWED_FIELDS = {
     "redis_port",
     "agent_url",
     "agent_secret_ref",
+    # стенд BPMkit Server: адрес сервера, имя стенда на нём и ССЫЛКА на токен разработчика
+    # (само значение -- отдельным POST /api/secret/<ref> в хранилище BPMkit).
+    "server_url",
+    "server_stand",
+    "server_secret_ref",
     # удалённый (http) стенд — адрес одной строкой (``stand_url``, его же
     # первым читает BPMkit) и учётка администратора: логин и ССЫЛКА на пароль в
     # хранилище секретов (сам пароль через форму не проходит).
@@ -456,7 +469,34 @@ def _normalize_http_record(record: dict, body: dict, *, creating: bool) -> None:
 # игнорирует), если клиент вдруг их пришлёт — защита от того, чтобы кто-то
 # принял отсутствие ошибки за "пароль сохранён". Секреты — только через
 # отдельный secretstore/secret_ref_*, никогда открытым текстом в реестре.
-_REGISTER_FORBIDDEN_FIELDS = {"db_password", "admin_password", "password", "secret", "secret_value"}
+_REGISTER_FORBIDDEN_FIELDS = {"db_password", "admin_password", "password", "secret", "secret_value",
+                              "token", "server_token"}
+
+#: ref токена стенда BPMkit Server по умолчанию -- в том же пространстве имён хранилища, что и
+#: токен удалённого режима (то же имя предлагает stand_register BPMkit).
+_SERVER_SECRET_REF = DEFAULT_REMOTE_TOKEN_REF.split(":", 1)[0] + ":{name}:server"
+
+#: Поля записи, осмысленные только при transport=server.
+_SERVER_FIELDS = ("server_url", "server_stand", "server_secret_ref")
+
+
+def _normalize_server_record(name: str, record: dict) -> None:
+    """Запись стенда BPMkit Server: только её поля, адрес без хвоста /dev/mcp, ref по умолчанию.
+
+    Всё, что относится к локальному или прямому доступу (пути, БД, Redis, агент, движок,
+    администратор, публичный адрес маршрута), у такой записи знает сервер -- снимается."""
+    local_only = set(SERVER_FOREIGN_FIELDS) | {
+        "host_kind", "logs_dir", "stand_host", "stand_port", "stand_scheme", "db_type",
+        "db_host", "db_port", "redis_host", "redis_port", "redis_db", "agent_ca",
+        "agent_verify_tls", "engine", "public_url", "k8s_namespace", "k8s_deployment",
+    }
+    for key in local_only:
+        record.pop(key, None)
+    url, error = normalize_server_url(record.get("server_url"))
+    if not error:
+        record["server_url"] = url
+    if not str(record.get("server_secret_ref") or "").strip():
+        record["server_secret_ref"] = _SERVER_SECRET_REF.format(name=name)
 
 # Человекочитаемые подписи источника логов для сообщений "лог недоступен".
 _LOG_SOURCE_LABELS = {"stand": "Стенд", "bpmkit": "BPMkit"}
@@ -711,6 +751,8 @@ def _redis_number(stand: Stand) -> Optional[int]:
     нигде — используется UI (``/api/stands``), чтобы дизейблить кнопку
     "Очистить Redis" только когда db реально нигде не найден.
     """
+    if stand.transport == Transport.SERVER:
+        return None
     _, _, db = _redis_connect_params(stand)
     return db
 
@@ -865,6 +907,8 @@ def _stand_entry(name: str, stand: Stand, status) -> dict:
         "remote_host": (
             (stand.stand_host or None)
             if stand.effective_transport == Transport.HTTP
+            # у записи «agent на сам стенд» хост берётся из адреса (stand_url), не из дефолта
+            and not (stand.transport == Transport.AGENT and stand.stand_host in ("127.0.0.1", ""))
             else None
         ),
         # Адрес BPMkit Server у стенда transport=server (колонка «Расположение»).
@@ -2140,6 +2184,11 @@ def make_handler(
                 self._send_json(404, {"error": f"стенд '{name}' не найден"})
                 return
             stand = registry.get(name)
+            if stand.transport == Transport.SERVER:
+                # Иначе очистка ушла бы в Redis ЭТОЙ машины (127.0.0.1 по умолчанию).
+                self._send_json(400, {"error": f"стенд '{name}': с ним работает BPMkit Server, "
+                                               "очистка Redis с этой машины недоступна"})
+                return
             host, port, db = _redis_connect_params(stand)
             if db is None:
                 self._send_json(400, {"error": _REDIS_MISSING_DB_MESSAGE})
@@ -2343,6 +2392,11 @@ def make_handler(
                 merged.pop("public_url", None)   # пустое поле «Изменить» снимает адрес
             if str(merged.get("transport") or Transport.LOCAL.value) == Transport.HTTP.value:
                 _normalize_http_record(merged, body, creating=existing is None)
+            if str(merged.get("transport") or "") == Transport.SERVER.value:
+                _normalize_server_record(name, merged)
+            else:
+                for key in _SERVER_FIELDS:
+                    merged.pop(key, None)
             stand = Stand.from_dict(name, merged)
             validation_errors = stand.validate()
             if validation_errors:
@@ -2402,6 +2456,8 @@ def make_handler(
             if poller is not None:
                 poller.poke()
             result: dict = {"ok": True, "name": name}
+            if stand.transport == Transport.SERVER:
+                result["server_secret_ref"] = stand.extra.get("server_secret_ref")
             if update:
                 result["updated"] = True
             if secret_saved:
@@ -2664,6 +2720,14 @@ def make_handler(
             configured = str(getattr(config, "remote_token_ref", "") or "").strip()
             if configured and configured == ref:
                 return RemoteModeController(config)
+            # Токен стенда BPMkit Server читает тоже BPMkit -- в то же хранилище, тем же путём.
+            try:
+                stands = _load_registry(config).list()
+            except RegistryError:
+                return None
+            for stand in stands:
+                if stand.transport == Transport.SERVER and stand.extra.get("server_secret_ref") == ref:
+                    return RemoteModeController(replace(config, remote_token_ref=ref))
             return None
 
         def _api_secret_post(self, ref: str) -> None:

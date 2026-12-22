@@ -480,13 +480,13 @@ def test_string_redis_port_round_trips_as_int():
 
 
 class TestServerRecord:
-    """Запись transport=server (BPMkit Server): сохранение не портит и не теряет поля (GAP-2001)."""
+    """Запись transport=server (BPMkit Server): сохранение не портит и не теряет поля."""
 
     _RECORD = {
         "transport": "server",
         "server_url": "https://bpmkit.example.test",
         "server_stand": "crm-test",
-        "server_secret_ref": "bpmsoft-mcp:srv:server",
+        "server_secret_ref": "bpmkit:srv:server",
         "environment": "dev",
         "project_docs_root": "D:/docs/srv",
         "vendor_name": "Vendor",

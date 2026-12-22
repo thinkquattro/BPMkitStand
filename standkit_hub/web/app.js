@@ -516,19 +516,20 @@
     // локальные поля (хостинг, каталоги, схема/хост/порт, Redis, движок)
     // для transport=http скрыты; БД — только при «Есть доступ к БД».
     form.querySelectorAll("[data-hide-when-transport]").forEach((el) => {
-      el.hidden = el.dataset.hideWhenTransport === transport;
+      el.hidden = el.dataset.hideWhenTransport.split(" ").includes(transport);
     });
     form.querySelectorAll("[data-db-block]").forEach((el) => {
-      el.hidden = isHttp && !form.elements.namedItem("has_db").checked;
+      // у стенда BPMkit Server локальной БД нет вовсе
+      el.hidden = transport === "server" || (isHttp && !form.elements.namedItem("has_db").checked);
     });
     form.querySelectorAll(".register-conditional[data-when-host-kind]").forEach((el) => {
-      el.hidden = isHttp || el.dataset.whenHostKind !== hostKind;
+      el.hidden = isHttp || transport === "server" || el.dataset.whenHostKind !== hostKind;
     });
     // verify_tls показываем только при stand_scheme=https: на http флаг ничего
     // не меняет и лишь путает. Механика — та же самая, третий
     // атрибут data-when-*, а не отдельная ветка «на новый лад».
     form.querySelectorAll(".register-conditional[data-when-scheme]").forEach((el) => {
-      el.hidden = el.dataset.whenScheme !== scheme;
+      el.hidden = transport === "server" || el.dataset.whenScheme !== scheme;
     });
   }
 
@@ -694,6 +695,10 @@
     "redis_port",
     "agent_url",
     "agent_secret_ref",
+    // стенд BPMkit Server (значение токена сюда не входит -- см. saveServerToken)
+    "server_url",
+    "server_stand",
+    "server_secret_ref",
     // удалённый стенд — адрес одной строкой и учётка администратора
     // (сам пароль — только в хранилище секретов, в форме лишь ссылка на него).
     "stand_url",
@@ -790,6 +795,17 @@
     const pwBox = form.elements.namedItem("db_password_from_config");
     if (pwBox && pwBox.checked && !inHiddenRegisterBlock(pwBox)) payload.db_password_from_config = true;
     return payload;
+  }
+
+  /** Токен стенда BPMkit Server: из защищённого поля прямо в хранилище секретов BPMkit
+   * (ref -- из записи). В тело регистрации и в реестр значение не попадает. */
+  async function saveServerToken(form, saved) {
+    const input = form.elements.namedItem("server_token");
+    const value = input ? input.value.trim() : "";
+    if (input) input.value = "";
+    if (!value || !saved.server_secret_ref) return;
+    const ref = saved.server_secret_ref;
+    await apiSend("POST", `/api/secret/${encodeURIComponent(ref)}`, { value });
   }
 
   /** что не так с формой удалённого стенда до отправки (или ""). */
@@ -1211,9 +1227,14 @@
       submitBtn.disabled = true;
       try {
         const data = await apiSend("POST", editing ? "/api/stand/update" : "/api/stand/register", payload);
-        closeRegisterModal();
         // недоступный публичный адрес -- предупреждение: запись сохранена
-        const warnings = Array.isArray(data.warnings) ? data.warnings : [];
+        const warnings = Array.isArray(data.warnings) ? data.warnings.slice() : [];
+        try {
+          await saveServerToken(form, data);
+        } catch (e) {
+          warnings.push(`Токен не сохранён: ${describeApiError(e)}. Повторите через «Изменить».`);
+        }
+        closeRegisterModal();
         showActionStatus(
           `Стенд ${data.name || payload.name} ${editing ? "обновлён" : "зарегистрирован"}` +
             (warnings.length ? `. ${warnings.join(" ")}` : ""),

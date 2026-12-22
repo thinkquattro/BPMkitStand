@@ -12,9 +12,11 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from urllib.parse import quote
 
 import standkit_hub.server as server_module
 from standkit.registry import Registry
+from standkit_hub.config import DEFAULT_REMOTE_TOKEN_REF
 from standkit_hub.server import _REGISTER_ALLOWED_FIELDS
 
 from tests.test_hub_server import _request, _start_hub, _write_config
@@ -720,7 +722,7 @@ class TestGap1037HttpStandForm:
         html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
         assert 'name="stand_url"' in html and 'name="admin_user"' in html
         assert 'name="secret_ref_admin"' in html and 'name="has_db"' in html
-        assert html.count('data-hide-when-transport="http"') >= 3
+        assert html.count('data-hide-when-transport="http server"') >= 3
         assert "data-db-block" in html
         js = _app_js()
         assert "data-hide-when-transport" in js and "[data-db-block]" in js
@@ -867,8 +869,11 @@ class TestGap1463PublicUrl:
         assert "public_url" in _REGISTER_ALLOWED_FIELDS
 
 
+_REF = DEFAULT_REMOTE_TOKEN_REF.split(":", 1)[0] + ":srv:server"
+
+
 class TestServerStandForm:
-    """Регистрация «BPMkit Server» формой диспетчера (GAP-2001)."""
+    """Регистрация «BPMkit Server» формой диспетчера."""
 
     _FORM = {
         "name": "srv",
@@ -880,7 +885,7 @@ class TestServerStandForm:
         "transport": "server",
         "server_url": "https://bpmkit.example.test",
         "server_stand": "crm-test",
-        "server_secret_ref": "bpmsoft-mcp:srv:server",
+        "server_secret_ref": _REF,
     }
 
     def _hub(self, tmp_path):
@@ -933,9 +938,9 @@ class TestServerStandForm:
         monkeypatch.setattr(server_module.redis_min, "flush_db", lambda *a: flushed.append(a))
         post, registry_path = self._hub(tmp_path)
         assert post("/api/stand/register", self._FORM)[0] == 200
-        status, body = post("/api/secret/bpmsoft-mcp%3Asrv%3Aserver", {"value": "bpk_d_VALUE"})
+        status, body = post(f"/api/secret/{quote(_REF, safe='')}", {"value": "bpk_d_VALUE"})
         assert status == 200, body
-        assert stored == [("bpmsoft-mcp:srv:server", "bpk_d_VALUE")]
+        assert stored == [(_REF, "bpk_d_VALUE")]
         assert "bpk_d_VALUE" not in registry_path.read_text(encoding="utf-8")
         for action in ("start", "stop", "restart", "redis-clear"):
             status, body = post(f"/api/stand/srv/{action}", {})
