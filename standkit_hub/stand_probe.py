@@ -33,6 +33,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
 
+from standkit import health
+from standkit.models import ProbeState, Stand, normalize_server_url
 from standkit.secrets import SecretError, get_secret
 from standkit_hub import redis_min
 
@@ -760,6 +762,20 @@ def _dir_checks(params: dict) -> list[dict]:
     return rows
 
 
+def _server_checks(params: dict) -> list[dict]:
+    record = {k: params.get(k) for k in ("server_url", "server_stand")}
+    url, error = normalize_server_url(record["server_url"])
+    if error:
+        return [_check("server.url", "Адрес сервера", "fail", error)]
+    status = health.check_server_stand(Stand.from_dict("__test__", {"transport": "server",
+                                                                    "server_url": url}))
+    if status.http == ProbeState.OK:
+        return [_check("server.healthz", "BPMkit Server", "ok",
+                       f"{url} отвечает; токен и имя стенда эта проверка не проверяет")]
+    return [_check("server.healthz", "BPMkit Server", "fail",
+                   status.details.get("http_reason") or "сервер не ответил")]
+
+
 def test_connection(params: Any) -> dict:
     """Кнопка «Тест»: построчные проверки введённых данных до сохранения.
 
@@ -773,7 +789,11 @@ def test_connection(params: Any) -> dict:
     """
     if not isinstance(params, dict):
         return {"ok": False, "checks": [_check("params", "Параметры", "fail", "ожидался объект с полями формы")]}
-    groups = [_dir_checks, _site_checks, _db_checks, _redis_checks]
+    if str(params.get("transport") or "").strip().lower() == "server":
+        # С этой машины у стенда BPMkit Server проверяется только сам сервер (без токена).
+        groups = [_server_checks]
+    else:
+        groups = [_dir_checks, _site_checks, _db_checks, _redis_checks]
     with ThreadPoolExecutor(max_workers=len(groups)) as pool:
         futures = [pool.submit(g, params) for g in groups]
         checks: list[dict] = []

@@ -301,7 +301,7 @@
           <!-- публичный адрес маршрута этажа пользователя BPMkit Server: при
                сохранении диспетчер проверяет GET <адрес>/healthz и предупреждает,
                если адрес недоступен (запись всё равно сохраняется). -->
-          <label>Публичный адрес маршрута этажа пользователя (public_url)
+          <label class="register-local" data-hide-when-transport="server">Публичный адрес маршрута этажа пользователя (public_url)
             <input type="text" name="public_url" placeholder="https://bpmkit.example.ru/u/имя-стенда" autocomplete="off" />
             <small class="field-hint">
               Адрес, по которому пользователи чата открывают маршрут этого стенда на BPMkit
@@ -322,10 +322,11 @@
                 <!-- удалённый стенд, к которому есть только веб-адрес
                      и учётка. Процессом такого стенда управлять нечем. -->
                 <option value="http">http — удалённый, без агента</option>
+                <option value="server">BPMkit Server — стенд на сервере</option>
               </select>
             </label>
             <!-- у удалённого (http) стенда хостинга «здесь» нет — поле скрыто. -->
-            <label class="register-local" data-hide-when-transport="http">Хостинг
+            <label class="register-local" data-hide-when-transport="http server">Хостинг
               <select name="host_kind">
                 <option value="kestrel" selected>kestrel</option>
                 <option value="iis">iis</option>
@@ -365,6 +366,31 @@
             </label>
           </div>
 
+          <div class="register-conditional" data-when-transport="server" hidden>
+            <p class="field-hint">
+              Стенд, с которым работает BPMkit Server. Секреты самого стенда хранит сервер;
+              здесь только адрес, имя стенда и токен разработчика. Запуск, остановка и
+              Redis с этой машины недоступны.
+            </p>
+            <label>Адрес сервера (server_url)
+              <input type="text" name="server_url" placeholder="https://bpmkit.example.com" autocomplete="off" />
+            </label>
+            <label>Имя стенда на сервере (server_stand)
+              <input type="text" name="server_stand" autocomplete="off" />
+            </label>
+            <label>Ссылка на токен (server_secret_ref)
+              <input type="text" name="server_secret_ref" autocomplete="off" placeholder="подставится сам" />
+              <small class="field-hint">Пусто — диспетчер составит ссылку по имени стенда.</small>
+            </label>
+            <label>Токен разработчика
+              <input type="password" name="server_token" autocomplete="new-password" />
+              <small class="field-hint">
+                Токен выдаёт администратор сервера. Сохраняется в хранилище секретов BPMkit,
+                в реестр не пишется. Пусто — ранее сохранённый не меняется.
+              </small>
+            </label>
+          </div>
+
           <div class="register-conditional" data-when-transport="agent" hidden>
             <label>Agent URL
               <input type="text" name="agent_url" placeholder="https://host:8765" />
@@ -395,7 +421,7 @@
             </small>
           </div>
 
-          <div class="register-local" data-hide-when-transport="http">
+          <div class="register-local" data-hide-when-transport="http server">
           <label>Каталог стенда (stand_dir)
             <span class="path-row">
               <input type="text" name="stand_dir" />
@@ -530,7 +556,7 @@
             </label>
           </div>
           </div>
-          <div class="register-local" data-hide-when-transport="http">
+          <div class="register-local" data-hide-when-transport="http server">
           <input type="hidden" name="engine" />
           <div class="field-hint" id="register-engine-row" hidden>
             Движок: <b id="register-engine-text"></b>

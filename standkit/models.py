@@ -20,7 +20,8 @@ projects.sample.json в корне репозитория) плюс универ
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields
+import re
+from dataclasses import MISSING, dataclass, field, fields
 from enum import Enum
 from typing import Any, Optional
 from urllib.parse import urlsplit
@@ -71,6 +72,77 @@ class ProbeState(str, Enum):
     UNKNOWN = "unknown"
     # Проба сознательно не выполнялась (например, глубокая БД-проба выключена флагом).
     SKIPPED = "skipped"
+
+
+# --- запись transport=server (BPMkit Server) ----------------------------------------------
+# Контракт записи задаёт BPMkit: адрес сервера, имя стенда на
+# сервере и ССЫЛКА на токен разработчика. Значения токена и секретов самого стенда в записи нет.
+
+#: Секреты и поля прямого доступа к стенду: у серверной записи их знает сервер.
+SERVER_FOREIGN_FIELDS = (
+    "secret_ref_db", "secret_ref_admin", "secret_ref_git", "agent_secret_ref", "admin_password",
+    "db_password", "db_user", "admin_user", "stand_dir", "configuration_path", "db_name",
+    "agent_url", "stand_url", "web_app_path", "wsc_dll", "db_bin", "iis_site", "iis_app_pool",
+    "docker_container", "docker_compose_file", "docker_compose_service",
+)
+_SERVER_STAND_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_SERVER_REF_RE = re.compile(r"^[A-Za-z0-9._-]+(?::[A-Za-z0-9._-]+)+$")
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def normalize_server_url(raw: Any) -> "tuple[str, str]":
+    """Адрес BPMkit Server -> ``(базовый_адрес, "")`` либо ``("", причина отказа)``.
+
+    Только https (http -- лишь для этой же машины): по нему уходит токен разработчика.
+    Хвост ``/dev/mcp`` снимается -- путь BPMkit добавляет сам."""
+    text = str(raw or "").strip()
+    if not text:
+        return "", "server_url обязателен -- адрес BPMkit Server, например https://bpmkit.example.com"
+    bad = "server_url: нужен адрес вида https://хост[:порт][/префикс] без пароля, ? и #"
+    try:
+        parts = urlsplit(text)
+        host = (parts.hostname or "").lower()
+        parts.port  # noqa: B018 -- ValueError на некорректном порту
+    except ValueError:
+        return "", bad
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return "", bad
+    if parts.username or parts.password or parts.query or parts.fragment:
+        return "", bad
+    if scheme == "http" and host not in _LOOPBACK_HOSTS:
+        return "", "server_url: только https -- по открытому http токен не передаётся"
+    path = parts.path.rstrip("/")
+    if path.lower().endswith("/dev/mcp"):
+        path = path[: -len("/dev/mcp")]
+    return f"{scheme}://{parts.netloc}{path}", ""
+
+
+def server_record_errors(record: dict) -> "list[str]":
+    """Что не так с записью ``transport=server`` (пустой список -- запись годная).
+
+    Значение поля ref в тексты не попадает: в него могли вставить сам токен."""
+    errors: list[str] = []
+    _url, url_error = normalize_server_url(record.get("server_url"))
+    if url_error:
+        errors.append(url_error)
+    if not _SERVER_STAND_RE.match(str(record.get("server_stand") or "").strip()):
+        errors.append("server_stand обязателен -- имя стенда на BPMkit Server (латиница, цифры, ._-)")
+    ref = str(record.get("server_secret_ref") or "").strip()
+    if not ref or ref.lower().startswith(("bpk_", "bearer ")) or not _SERVER_REF_RE.match(ref):
+        errors.append(
+            "server_secret_ref обязателен: ссылка на секрет в хранилище, а не значение токена"
+        )
+    foreign = sorted(
+        k for k in SERVER_FOREIGN_FIELDS
+        if str(record.get(k) or "").strip() and not (k == "admin_user" and record[k] == "Supervisor")
+    )
+    if foreign:
+        errors.append(
+            "у стенда BPMkit Server нет локальных секретов и полей доступа -- уберите: "
+            + ", ".join(foreign)
+        )
+    return errors
 
 
 # Поля, обязательные для валидной записи Stand (без них смысла в объекте нет).
@@ -216,12 +288,20 @@ class Stand:
         return cls(name=name, extra=extra, **kwargs)
 
     def to_dict(self) -> dict:
-        """Сериализует запись обратно в словарь для записи в projects.json (без ``name``)."""
+        """Сериализует запись обратно в словарь для записи в projects.json (без ``name``).
+
+        Запись ``transport=server`` пишется БЕЗ дефолтов локального стенда: BPMkit отказывает
+        серверной записи, в которой появились ``admin_user``, пути или секреты стенда, а
+        реестр сохраняется целиком при правке ЛЮБОГО стенда."""
         result: dict[str, Any] = {}
         for f in fields(self):
             if f.name in ("name", "extra"):
                 continue
             value = getattr(self, f.name)
+            if self.transport == Transport.SERVER and f.name != "transport":
+                default = f.default_factory() if f.default is MISSING else f.default
+                if value == default:
+                    continue
             if f.name == "transport":
                 value = value.value if isinstance(value, Transport) else value
             elif f.name == "host_kind":
@@ -239,7 +319,10 @@ class Stand:
         parts = urlsplit(raw)
         if (parts.scheme or "").lower() not in ("http", "https") or not parts.netloc:
             return None
-        return f"{parts.scheme.lower()}://{parts.netloc}{parts.path.rstrip('/')}"
+        path = parts.path.rstrip("/")
+        if path.lower().endswith("/dev/mcp"):
+            path = path[: -len("/dev/mcp")]
+        return f"{parts.scheme.lower()}://{parts.netloc}{path}"
 
     def web_url(self) -> Optional[str]:
         """Адрес веб-приложения стенда без хвостового «/» либо ``None``.
@@ -288,9 +371,30 @@ class Stand:
         Поле реестра при этом НЕ переписывается молча — интерпретация живёт в
         рантайме, а UI показывает предупреждение (см. ``transport_warning``).
         """
-        if self.transport == Transport.AGENT and not (self.agent_url or "").strip():
+        if self.transport == Transport.AGENT and (
+            not (self.agent_url or "").strip() or self._agent_url_is_stand()
+        ):
             return Transport.HTTP
         return self.transport
+
+    def _agent_url_is_stand(self) -> bool:
+        """``agent_url`` указывает на САМ стенд (тот же хост и порт, что его веб-адрес):
+        запись «агент = сам стенд», заведённая до транспорта ``http``. Агент на машине стенда
+        со своим портом -- настоящий агент; loopback не считается. То же правило у BPMkit."""
+        if self.transport != Transport.AGENT:
+            return False
+        agent_host, agent_port = _url_host_port(self.agent_url)
+        if not agent_host or agent_host in _LOOPBACK_HOSTS + ("0.0.0.0",):
+            return False
+        host, port = _url_host_port(self.extra.get("stand_url"))
+        ports = {port}
+        if not host:
+            host = str(self.stand_host or "").strip().lower()
+            ports = {
+                _coerce_int(self.stand_port, default=0),
+                _coerce_int(self.extra.get("stand_https_port"), default=0),
+            }
+        return bool(host) and agent_host == host and agent_port in ports
 
     @property
     def transport_warning(self) -> Optional[str]:
@@ -299,6 +403,11 @@ class Stand:
             return (
                 "в реестре указан transport=agent, но адрес агента (agent_url) не задан — "
                 "запись читается как удалённый стенд без агента (http)"
+            )
+        if self._agent_url_is_stand():
+            return (
+                "в реестре указан transport=agent, но agent_url -- адрес самого стенда, а не "
+                "агента: запись читается как удалённый стенд без агента (http)"
             )
         return None
 
@@ -311,6 +420,8 @@ class Stand:
         errors: list[str] = []
         if not self.name:
             errors.append("name не может быть пустым")
+        if self.transport == Transport.SERVER:
+            return errors + server_record_errors(self.to_dict())
         # У стенда на транспорте http локальной папки нет ПО ПОСТРОЕНИЮ
         # (W0 прямо запрещает stand_dir у такой записи), поэтому
         # требовать её здесь значило бы объявить невалидной каждую корректную
@@ -450,6 +561,19 @@ def _coerce_int(value: Any, *, default: int) -> int:
         return int(str(value).strip())
     except (TypeError, ValueError):
         return default
+
+
+def _url_host_port(value: Any) -> "tuple[str, int]":
+    """``(хост, порт)`` адреса (порт по схеме, если не задан); ``("", 0)`` -- адреса нет."""
+    text = str(value or "").strip()
+    if not text:
+        return "", 0
+    try:
+        parts = urlsplit(text if "://" in text else "http://" + text)
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        return (parts.hostname or "").lower(), port
+    except ValueError:
+        return "", 0
 
 
 def _coerce_transport(value: Any) -> Transport:
