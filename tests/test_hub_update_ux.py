@@ -577,7 +577,7 @@ def test_long_reasons_go_to_hint_or_more_via_node(tmp_path):
     js = _read_js()
     names = ("releasesBlock", "installerBlock", "parseVersion", "compareVersions",
              "isNewerVersion", "pendingInstaller", "formatMegabytes", "mcpUpdateView",
-             "setNote")
+             "setNote", "autoEventNextStep", "describeAutoEvent")
     reason = ("причина " * 40).strip()
     script = "\n".join([*(_extract_function(js, n) for n in names),
         "const NOTE_LIMIT = 140;",
@@ -585,13 +585,21 @@ def test_long_reasons_go_to_hint_or_more_via_node(tmp_path):
         "const view = mcpUpdateView({state: {releases: {known_latest: '2.0.0', status: 'error',",
         "  current_version: '1.0.0', update_available: true, detail: reason}}});",
         "const node = {}; setNote(node, reason);",
-        "console.log(JSON.stringify([view.detail, view.hint, node.textContent, node.title]));"])
+        "const next = (kind, rel) => describeAutoEvent({kind, from: '1.0.0', to: '2.0.0'}, '1.0.0',",
+        "  autoEventNextStep({state: {releases: rel}}, {kind, from: '1.0.0'}));",
+        "console.log(JSON.stringify([view.detail, view.hint, node.textContent, node.title,",
+        "  [next('install_failed', {update_available: true}), next('rolled_back', {bad_versions: ['1.0.0']}),",
+        "   next('rolled_back', {})]]));"])
     path = tmp_path / "notes.js"
     path.write_text(script, encoding="utf-8")
     proc = subprocess.run([NODE_BIN, str(path)], capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=30)
     assert proc.returncode == 0, proc.stderr
-    detail, hint, shown, title = json.loads(proc.stdout)
+    detail, hint, shown, title, events = json.loads(proc.stdout)
+    # неудачная автоматика говорит, что нажать, -- по кнопкам, которые сейчас есть
+    assert [e.split("— ")[1] for e in events] == [
+        "нажмите «Скачать»", "для повтора нажмите «Разрешить снова»",
+        "нажмите «Проверить обновления»"]
     assert len(detail) <= 80 and "Повторить" in detail and hint == reason
     assert len(shown) <= NOTE_LIMIT and title == reason
     assert 'id="upd-hub-selfupdate-fail-more"' in _read("index.html")
