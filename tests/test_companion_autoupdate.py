@@ -1592,6 +1592,31 @@ class TestConcurrentAutoUpdateAndVerification:
         assert result["kind"] == "install_partial"
         assert autoupdate.repair_target(state) == "1.3.20"
 
+    @pytest.mark.parametrize("server_started", [False, True])
+    def test_partial_marker_wins_over_matching_exe_and_manifest(self, env, tmp_path,
+                                                                server_started):
+        """Прерванная установка успела заменить manifest.json и exe, а новые файлы канала
+        откат удалил: сверка сумм сходится, но это `install_partial` с ремонтом, а не
+        `installed`/`confirmed` — даже если сервер новой версии уже поднялся."""
+        state, _ctx, binary, marker_path = env
+        _pending(state, binary)
+        (binary.parent.parent / "manifest.json").write_text(
+            json.dumps({"version": "1.3.20"}), encoding="utf-8")
+        binary.write_bytes(NEW_EXE)
+        if server_started:
+            _marker(marker_path, ok=True, ok_at="2026-10-20T11:55:00Z")
+        log = tmp_path / "installer_setup.log"
+        log.write_bytes(b"Log opened.\r\n"
+                        + b"2026-10-24 13:01:21.600   BPMKIT_PARTIAL: aborted_mid_copy\r\n")
+        _launched_finished(state, log)
+
+        result = autoupdate.reconcile_pending(state, now=NOW)
+
+        assert result["kind"] == "install_partial"
+        assert result["problems"] == ["installer_aborted"]
+        assert autoupdate.repair_target(state) == "1.3.20"
+        assert state.releases["last_auto_event"]["kind"] == "install_partial"
+
     def test_installer_exe_busy_deferred_marker(self, env, tmp_path):
         """Установщик не дождался освобождения exe и отказал ДО копирования — отложено."""
         state, _ctx, binary, _m = env
