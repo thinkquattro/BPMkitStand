@@ -103,6 +103,9 @@ _CLI_WRITE_TIMEOUT_S = 60.0
 _DETAIL_LIMIT = 300
 
 _cache_lock = threading.Lock()
+#: Один запуск ``consent-info`` за раз и последний отказ: ключ -> (время, сводка).
+_info_lock = threading.Lock()
+_last_fail: dict = {}
 _cache: dict = {}
 
 
@@ -290,6 +293,25 @@ def consent_info(settings, *, run: Optional[Callable] = None,
     if cached is not None:
         return cached
 
+    # Одна сводка за раз: опрос из нескольких вкладок не запускает несколько процессов CLI.
+    asked = time.monotonic()
+    with _info_lock:
+        cached = _cache_get(key)
+        if cached is not None:
+            return cached
+        failed = _last_fail.get(key)
+        if failed is not None and failed[0] >= asked:   # отказ получен, пока ждали очередь
+            return dict(failed[1])
+        snapshot = _consent_from_cli(settings, key, cli, source, run, cache_ttl)
+        if snapshot.get("available"):
+            _last_fail.pop(key, None)
+        else:
+            _last_fail[key] = (time.monotonic(), snapshot)
+        return snapshot
+
+
+def _consent_from_cli(settings, key, cli: list, source: Optional[str],
+                      run: Optional[Callable], cache_ttl: float) -> dict:
     try:
         payload = _run_json(settings, CONSENT_INFO_TAIL, run=run,
                             failure="CLI BPMkit не ответил на запрос сведений о согласиях")
@@ -360,6 +382,7 @@ def invalidate_cache() -> None:
     """Сбросить кэш сводки. Зовётся после КАЖДОЙ мутации согласий."""
     with _cache_lock:
         _cache.clear()
+    _last_fail.clear()
 
 
 def _cache_get(key) -> Optional[dict]:

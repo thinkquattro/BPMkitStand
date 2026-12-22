@@ -129,6 +129,7 @@
     });
     const btn = document.getElementById("btn-settings");
     if (btn) btn.classList.toggle("active", target === "settings");
+    if (target === "settings") refreshRemoteStatus(); // раздел «MCP-сервер» мог остаться открытым
   }
 
   function selectSettingsPane(name) {
@@ -138,7 +139,10 @@
     document.querySelectorAll(".settings-pane").forEach((pane) => {
       pane.classList.toggle("active", pane.dataset.pane === name);
     });
-    if (name === "mcp") refreshMcpOverview(false);
+    if (name === "mcp") {
+      refreshMcpOverview(false);
+      refreshRemoteStatus();
+    }
   }
 
   function openSettings(pane) {
@@ -3138,6 +3142,12 @@
     running: "работает",
     unresponsive: "процесс жив, порт не отвечает",
   };
+  // «Проверяется» и «проверить не удалось» -- не «токена нет».
+  const REMOTE_TOKEN_TEXT = {
+    absent: "; токен не задан",
+    checking: "; токен проверяется…",
+    unknown: "; проверить токен не удалось",
+  };
   const REMOTE_FIELDS = ["remote_host", "remote_port", "remote_profile", "remote_token_ref"];
   const REMOTE_CHECKS = ["remote_allow_query_token", "remote_autostart"];
   let remoteTokenHint = "";
@@ -3147,8 +3157,10 @@
     if (!el) return;
     let text = REMOTE_STATE_TEXT[data.state] || data.state;
     if (data.state === "running" && data.pid) text += ` (pid ${data.pid}, ${data.host}:${data.port})`;
-    if (!data.token_present) text += "; токен не задан";
+    const tokenState = data.token_state || (data.token_present ? "present" : "absent");
+    text += REMOTE_TOKEN_TEXT[tokenState] || "";
     el.textContent = text;
+    renderRemoteSecretStatus(data.token_ref, tokenState);
     const urlEl = document.getElementById("mcpremote-url");
     if (urlEl) urlEl.textContent = data.url || "";
     const hintEl = document.getElementById("mcpremote-token-hint");
@@ -3158,6 +3170,25 @@
     if (errEl && data.log_tail && data.state !== "running" && data.state !== "stopped") {
       errEl.textContent = `журнал: ${data.log_tail}`;
     }
+    if (errEl && data.last_error) errEl.textContent = data.last_error;
+  }
+
+  // Пометка у поля «Токен доступа» -- из того же ответа, что и строка состояния.
+  function renderRemoteSecretStatus(ref, tokenState) {
+    const el = document.querySelector('[data-ref-status="remote_token_ref"]');
+    const input = document.getElementById("settings-form").elements.namedItem("remote_token_ref");
+    if (!el || !input || !ref || input.value !== ref) return;
+    paintSecretStatus(el, tokenState);
+  }
+
+  function paintSecretStatus(el, state) {
+    const [text, color] = {
+      present: ["секрет задан", "var(--bpmkit-ok)"],
+      absent: ["секрет НЕ задан", "var(--bpmkit-down)"],
+      checking: ["проверяется…", ""],
+    }[state] || ["проверить не удалось", ""];
+    el.textContent = text;
+    el.style.color = color;
   }
 
   // --- автозапуск при входе в Windows (задача Планировщика) ---
@@ -3199,15 +3230,32 @@
     }
   }
 
+  // Состояние удалённого режима видно только в разделе «MCP-сервер» настроек: на остальных
+  // экранах и в свёрнутой вкладке опрос запускал бы BPMkit.exe впустую.
+  function remotePaneVisible() {
+    const pane = document.querySelector('.settings-pane[data-pane="mcp"]');
+    return !document.hidden && currentScene() === "settings" &&
+      !!pane && pane.classList.contains("active");
+  }
+
+  let remoteStatusBusy = false; // ответ прошлого опроса ещё не пришёл
+  let remoteActionBusy = false; // идёт действие кнопки: опрос не перерисовывает его текст
+
   async function refreshRemoteStatus() {
     const el = document.getElementById("mcpremote-status");
-    if (!el) return;
+    if (!el || remoteStatusBusy || remoteActionBusy || !remotePaneVisible()) return;
+    remoteStatusBusy = true;
     try {
-      renderRemoteStatus(await apiGet("/api/remote/status"));
+      const data = await apiGet("/api/remote/status");
+      if (!remoteActionBusy) {
+        renderRemoteStatus(data);
+        await refreshLogonTask();
+      }
     } catch (e) {
       el.textContent = `ошибка: ${describeApiError(e)}`;
+    } finally {
+      remoteStatusBusy = false;
     }
-    refreshLogonTask();
   }
 
   // Сохраняем ТОЛЬКО поля удалённого режима перед запуском: сервер мержит тело поверх
@@ -3267,15 +3315,18 @@
     startBtn.addEventListener("click", async () => {
       errorEl.textContent = "";
       startBtn.disabled = true;
+      remoteActionBusy = true;
+      document.getElementById("mcpremote-status").textContent = "проверяю токен и запускаю…";
       try {
         await saveRemoteFields();
         renderRemoteStatus(await apiSend("POST", "/api/remote/start"));
       } catch (e) {
         errorEl.textContent = describeApiError(e);
-        await refreshRemoteStatus();
       } finally {
         startBtn.disabled = false;
+        remoteActionBusy = false;
       }
+      refreshRemoteStatus();
     });
     document.getElementById("mcpremote-stop-btn").addEventListener("click", async () => {
       errorEl.textContent = "";
@@ -3322,9 +3373,10 @@
         errorEl.textContent = "";
         if (tokenMsg) tokenMsg.textContent = "";
         genBtn.disabled = true;
+        remoteActionBusy = true;
         // Первый запуск BPMkit.exe на медленной машине занимает до десятков секунд: пока идёт
         // работа, показываем это, а не молчим (кнопка заблокирована).
-        if (tokenMsg) tokenMsg.textContent = "Создаю токен… на медленной машине это может занять до полутора минут.";
+        if (tokenMsg) tokenMsg.textContent = "Создаю токен… на медленной машине это может занять до трёх минут.";
         try {
           await saveRemoteFields(); // ссылка на токен берётся из формы
           const data = await apiSend("POST", "/api/remote/token/generate", {});
@@ -3337,7 +3389,9 @@
           errorEl.textContent = describeApiError(e);
         } finally {
           genBtn.disabled = false;
+          remoteActionBusy = false;
         }
+        refreshRemoteStatus();
       });
     }
   }
@@ -7831,8 +7885,7 @@
       }
       try {
         const data = await apiGet(`/api/secret/${encodeURIComponent(ref)}`);
-        statusEl.textContent = data.has_secret ? "секрет задан" : "секрет НЕ задан";
-        statusEl.style.color = data.has_secret ? "var(--bpmkit-ok)" : "var(--bpmkit-down)";
+        paintSecretStatus(statusEl, data.state || (data.has_secret ? "present" : "absent"));
       } catch (e) {
         statusEl.textContent = `ошибка: ${describeApiError(e)}`;
       }
