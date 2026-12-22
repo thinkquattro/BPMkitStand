@@ -498,7 +498,7 @@ def test_updates_window_one_install_button_and_no_stale_lines_via_node(tmp_path)
 
 @pytest.mark.skipif(NODE_BIN is None, reason="node недоступен в этой среде")
 def test_updates_elevation_warning_only_when_install_needs_admin_via_node(tmp_path):
-    """GAP-1895: при установке «для меня» плашки нет; «для всех» и после отказа
+    """При установке «для меня» плашки нет; «для всех» и после отказа
     elevation_required -- есть, пока названная в отказе версия не установлена."""
     import subprocess
     js = _read_js()
@@ -523,7 +523,7 @@ def test_updates_elevation_warning_only_when_install_needs_admin_via_node(tmp_pa
 
 
 def test_install_needs_admin_follows_install_dir_write_access(tmp_path, monkeypatch):
-    """GAP-1895: права нужны, только если каталог установки не пишется без повышения."""
+    """Права нужны, только если каталог установки не пишется без повышения."""
     from standkit_hub import server
     monkeypatch.setattr(server._installed_exe, "install_dirs", lambda: [str(tmp_path)])
     assert server._install_needs_admin() is False
