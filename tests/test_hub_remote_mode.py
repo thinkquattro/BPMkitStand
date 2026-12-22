@@ -540,7 +540,15 @@ class TestGap612TokenInBpmkitStore:
         c.status()
         assert len(cli.calls) == 1                      # опрос UI не плодит процессы BPMkit.exe
         c.start()
-        assert len(cli.calls) == 2                      # а перед запуском проверка свежая
+        assert len(cli.calls) == 1                      # недавнее «есть» перед запуском не перепроверяем
+
+    def test_start_rechecks_cached_absence(self, tmp_path, fresh_token_cache):
+        """Токен создали командой в терминале: старое «нет» из кэша запуску не мешает."""
+        cli = _FakeBpmkitCli()
+        w, c = _ctl(tmp_path, cli)
+        assert c.status()["token_state"] == "absent"
+        cli.store[DEFAULT_REMOTE_TOKEN_REF] = "x" * 32
+        assert c.start().healthy is True
 
     def test_generate_then_start_end_to_end(self, tmp_path, fresh_token_cache):
         cli = _FakeBpmkitCli()
@@ -740,12 +748,13 @@ class TestGap1486TokenCliTimeouts:
         assert ok, message
         assert cli.timeouts[-1] >= 60
 
-    def test_status_poll_stays_bounded_but_above_cold_start(self, tmp_path, fresh_token_cache):
+    def test_status_check_outlives_cold_start_under_load(self, tmp_path, fresh_token_cache):
+        """Холодный старт под нагрузкой -- 81 с; страница столько не ждёт, проверка фоновая."""
         cli = self._SlowCli()
         _w, c = _ctl(tmp_path, cli)
         c.token_present(fresh=True)
-        t = cli.timeouts[-1]
-        assert cli.COLD_START_S < t <= 45, "статус опрашивается часто: ждать минуту нельзя"
+        assert cli.timeouts[-1] > 81
+        assert rm._TOKEN_STATUS_WAIT_S <= 3
 
     def test_constants_are_ordered(self):
         assert rm._TOKEN_CLI_TIMEOUT_S > 17.5
@@ -803,3 +812,129 @@ def test_token_generation_invalidates_negative_autostart_cache(tmp_path):
     controller = rm.RemoteModeController(cfg, **kw)
     ok, _msg = controller.generate_token()
     assert ok and controller._read_absent_marker() is None
+
+
+class TestSlowCliIsNotMissingToken:
+    """Медленный ``BPMkit.exe``: один процесс проверки на диспетчер, «не ответил» != «нет»."""
+
+    def test_parallel_polls_share_one_process_and_do_not_wait_for_it(
+            self, tmp_path, monkeypatch, fresh_token_cache):
+        import threading
+        monkeypatch.setattr(rm, "_TOKEN_STATUS_WAIT_S", 0.05)
+        release, calls = threading.Event(), []
+
+        def slow(argv, env=None, timeout=None):
+            calls.append(argv)
+            release.wait(10)
+            return 0, "{}", ""
+        states = []
+
+        def poll():
+            _w, c = _ctl(tmp_path, slow)            # контроллер создаётся на каждый запрос
+            states.append(c.token_state(wait=0.05))
+        threads = [threading.Thread(target=poll) for _ in range(15)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        assert states == ["checking"] * 15 and len(calls) == 1
+        release.set()
+        _w, c = _ctl(tmp_path, slow)
+        assert c.token_state(wait=10) == "present"
+        assert c.token_state() == "present" and len(calls) == 1   # срок кэша -- от конца проверки
+
+    @pytest.mark.parametrize("answer", [
+        (-1, "", "BPMkit.exe не ответил за 120 с"),
+        (1, "", "Traceback: MemoryError"),
+        (1, json.dumps({"ok": False, "error": "хранилище секретов не читается"}), ""),
+    ])
+    def test_unanswered_check_starts_server_instead_of_claiming_no_token(
+            self, tmp_path, fresh_token_cache, answer):
+        w, c = _ctl(tmp_path, lambda argv, env=None, timeout=None: answer)
+        st = c.status()
+        assert st["token_state"] == "unknown" and st["token_present"] is False
+        assert c.start().healthy is True and len(w.spawned) == 1
+
+    def test_answer_taken_before_generation_does_not_hide_new_token(self, tmp_path, fresh_token_cache):
+        import threading
+        release, entered = threading.Event(), threading.Event()
+
+        def runner(argv, env=None, timeout=None):
+            if "--status" in argv:
+                entered.set()
+                release.wait(10)
+                return 1, json.dumps({"ok": False, "present": False}), ""
+            return 0, "{}", ""
+        _w, c = _ctl(tmp_path, runner)
+        assert c.token_state(wait=0.01) == "checking" and entered.wait(5)
+        assert c.generate_token()[0] is True
+        assert c.status()["token_present"] is True
+        release.set()
+        assert c.status()["token_present"] is True
+
+    def test_second_generation_waits_for_the_first(self, tmp_path, fresh_token_cache):
+        _w, c = _ctl(tmp_path, _FakeBpmkitCli())
+        with rm._TOKEN_WRITE_LOCK:
+            ok, message = c.generate_token()
+            assert ok is False and "уже создаётся" in message
+            assert c.token_state() == "checking"            # проверка записи не мешает
+        assert c.generate_token()[0] is True
+
+    def test_late_death_of_server_is_explained(self, tmp_path, fresh_token_cache):
+        """Процесс умер после ответа кнопки: причина из журнала видна в состоянии."""
+        cli = _FakeBpmkitCli()
+        cli.store[DEFAULT_REMOTE_TOKEN_REF] = "x" * 32
+        w, c = _ctl(tmp_path, cli)
+        w.health_after_spawn = None
+        assert c.start().healthy is False
+        assert c.status()["state"] == "starting"
+        log = c._log_file()
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("токен не найден (fail-closed)", encoding="utf-8")
+        w.alive_pids.clear()
+        for _ in range(2):                                  # видят все вкладки, не только первая
+            assert "fail-closed" in c.status()["last_error"]
+        c.stop()
+        assert "last_error" not in c.status()
+
+    def test_ui_polls_only_open_section_without_overlap(self):
+        js = (Path(server_module.__file__).parent / "web" / "app.js").read_text(encoding="utf-8")
+        body = js[js.index("async function refreshRemoteStatus()"):]
+        body = body[:body.index("\n  }\n")]
+        for guard in ("remoteStatusBusy", "remoteActionBusy", "remotePaneVisible()"):
+            assert guard in body[:body.index("apiGet")]
+        assert "проверить токен не удалось" in js
+
+
+def test_parallel_consent_and_hosts_requests_share_one_process(tmp_path, monkeypatch):
+    """Опрос из нескольких вкладок не множит процессы ``BPMkit.exe``."""
+    import threading
+    import time
+    from standkit_hub import consent_api, mcp_overview
+    calls = []
+
+    def slow_hosts(argv, env=None, timeout=None):
+        calls.append(argv)
+        time.sleep(0.3)
+        return 0, json.dumps({"clients": []}), ""
+
+    def slow_consent(argv):
+        calls.append(argv)
+        time.sleep(0.3)
+        return -1, "", "timed out"
+    monkeypatch.setattr(mcp_overview.license_api, "find_cli", lambda settings, **kw: list(CLI))
+    monkeypatch.setattr(consent_api, "_resolve_cli", lambda settings, **kw: (list(CLI), "settings"))
+    mcp_overview.invalidate()
+    consent_api.invalidate_cache()
+    cfg = _cfg(tmp_path)
+    for job in (lambda: mcp_overview.hosts(cfg, runner=slow_hosts),
+                lambda: consent_api.consent_info(cfg.companion, run=slow_consent)):
+        calls.clear()
+        threads = [threading.Thread(target=job) for _ in range(5)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        assert len(calls) == 1
+    mcp_overview.invalidate()
+    consent_api.invalidate_cache()

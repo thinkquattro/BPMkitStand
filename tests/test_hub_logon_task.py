@@ -220,7 +220,7 @@ def test_api_logon_task_auth_and_roundtrip(tmp_path, monkeypatch):
     monkeypatch.setattr(lt.sys, "platform", "win32")
     monkeypatch.setattr(lt, "current_user_id", lambda: USER)
     monkeypatch.setattr(RemoteModeController, "_cli_or_none", lambda self: CLI)
-    monkeypatch.setattr(RemoteModeController, "token_present", lambda self, fresh=False: True)
+    monkeypatch.setattr(RemoteModeController, "token_state", lambda self, **kw: "present")
     base_url, token, *_ = _start_hub(tmp_path)
     status, _b, _ = _request(base_url, "/api/remote/logon-task")
     assert status in (401, 403)
