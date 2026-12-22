@@ -1239,7 +1239,7 @@
   // "Подтвердить" (как было раньше у Стоп/Рестарт/Redis)
   // своё ("Перезапустить"), не меняя остальные вызовы.
 
-  function styledConfirm(title, text, okLabel) {
+  function styledConfirm(title, text, okLabel, details) {
     return new Promise((resolve) => {
       const overlay = document.getElementById("confirm-modal-overlay");
       const okBtn = document.getElementById("confirm-modal-ok-btn");
@@ -1248,6 +1248,12 @@
 
       document.getElementById("confirm-modal-title").textContent = title;
       document.getElementById("confirm-modal-text").textContent = text;
+      const more = document.getElementById("confirm-modal-more");
+      if (more) {
+        more.hidden = !details;
+        more.open = false;
+        document.getElementById("confirm-modal-more-text").textContent = details || "";
+      }
       okBtn.textContent = okLabel || "Подтвердить";
       overlay.hidden = false;
       okBtn.focus();
@@ -2291,6 +2297,18 @@
     // объекте ошибки проставляет только handleResponse, то есть его наличие
     // означает, что сервер ответил и это не сетевой сбой.
     return e instanceof TypeError && e.status === undefined;
+  }
+
+  // Плашка окна «Обновления» — не длиннее двух строк: «что случилось — что нажать».
+  // Длинный (серверный) текст обрезается, полный остаётся подсказкой title.
+  const NOTE_LIMIT = 140;
+
+  function setNote(node, text) {
+    if (!node) return;
+    const full = String(text || "");
+    const long = full.length > NOTE_LIMIT;
+    node.textContent = long ? `${full.slice(0, NOTE_LIMIT - 1).trimEnd()}…` : full;
+    node.title = long ? full : "";
   }
 
   function describeApiError(e) {
@@ -3530,7 +3548,7 @@
     if (event.kind === "rollback_failed") return `Версия ${from} не запустилась, откатить её не удалось — переустановите BPMkit`;
     if (event.kind === "install_unverified") return `Автоматическую установку версии ${to} не удалось подтвердить${when} — проверьте установку BPMkit`;
     if (event.kind === "install_deferred") return `Установка версии ${to} отложена${when}: файл MCP-сервера был занят`;
-    if (event.kind === "elevation_required") return `Версия ${to} не установлена${when}: BPMkit стоит для всех пользователей — запустите установщик и согласитесь на запрос прав администратора`;
+    if (event.kind === "elevation_required") return `Версия ${to} не установлена${when}: нужны права администратора — запустите установщик`;
     if (event.kind === "install_started") return `Запущена автоматическая установка версии ${to}${when}`;
     if (event.kind === "install_partial") return `Автоматическая установка версии ${to} не завершилась${when} — поставка смешанная, установка будет повторена`;
     if (event.kind === "manual_rollback") return `Версия ${from} откачена вручную${when} — автоматически не ставится`;
@@ -3593,6 +3611,9 @@
       const text = describeAutoEvent(rel.last_auto_event, rel.current_version);
       eventEl.hidden = !text;
       eventEl.textContent = text;
+      eventEl.title = (rel.last_auto_event || {}).kind === "elevation_required"
+        ? "BPMkit установлен для всех пользователей: запустите установщик и согласитесь на запрос прав администратора"
+        : "";
     }
     const reasonEl = byId("upd-auto-reason");
     if (reasonEl) {
@@ -3635,7 +3656,7 @@
       await apiSend("POST", "/api/settings", { companion: { update_mode: mode } });
       toast(UPDATE_MODE_SAVED[mode]);
     } catch (e) {
-      if (errorEl) errorEl.textContent = describeApiError(e);
+      setNote(errorEl, describeApiError(e));
     } finally {
       updateModeSaving = false;
       await refreshCompanionStatus({ quiet: true });
@@ -3826,9 +3847,10 @@
   const INSTALL_SESSION_WAIT_MS = 30000;
   const INSTALL_PENDING_KEY = "standkit-install-pending";
   const INSTALL_CLOSE_APPS_NOTE =
-    "Закройте Claude Desktop (и другие приложения, где подключён BPMkit) — иначе " +
-    "установщик не сможет заменить MCP-сервер. Диспетчер остановится и поднимется сам, " +
-    "запущенные стенды продолжат работать; эта страница переподключится.";
+    "Закройте Claude Desktop и другие приложения с BPMkit — иначе MCP не заменится.";
+  const INSTALL_CLOSE_APPS_DETAILS =
+    "Диспетчер остановится и поднимется сам, запущенные стенды продолжат работать; " +
+    "эта страница переподключится.";
 
   function installerBlock(status) {
     return (status && status.installer) || {};
@@ -3895,31 +3917,37 @@
       preview.hidden = !staged;
       if (staged) preview.textContent = installerPreviewText(status, staged);
     }
-    // длинный абзац описания канала ушёл из разметки (`upd-mcp-desc`
-    // убран) — та же информация (что сделает установщик, что закрыть перед
-    // запуском) теперь идёт в ту же строку деталей, что и статус запуска.
-    let installerNote = "";
-    if (staged) {
-      installerNote = `Установщик ${staged.version} скачан и проверен: он обновит MCP-сервер, диспетчер, ` +
-        "скиллы и документацию. " + INSTALL_CLOSE_APPS_NOTE;
-    }
+    // Плашка — две строки; что именно обновит установщик и что будет дальше — в подсказке.
+    const installerNote = staged
+      ? `Установщик ${staged.version} проверен. Закройте Claude Desktop и нажмите «Установить».`
+      : "";
+    const installerHint = staged
+      ? "Обновит MCP-сервер, диспетчер, скиллы и документацию. " +
+        `${INSTALL_CLOSE_APPS_NOTE} ${INSTALL_CLOSE_APPS_DETAILS}`
+      : "";
 
     const launched = installerBlock(status).launched;
     if (launched && launched.running) {
       setDetail("upd-installer-detail",
         `Установщик ${launched.version || ""} выполняется — диспетчер перезапустится сам.`);
     } else {
-      setDetail("upd-installer-detail", installerNote);
+      setDetail("upd-installer-detail", installerNote, installerHint);
     }
   }
 
-  function showInstallOverlay(text, hint, closable, actionLabel, actionHandler) {
+  function showInstallOverlay(text, hint, closable, actionLabel, actionHandler, details) {
     const overlay = byId("install-overlay");
     if (!overlay) return;
     byId("install-overlay-text").textContent = text;
     const hintEl = byId("install-overlay-hint");
     hintEl.textContent = hint || "";
     hintEl.hidden = !hint;
+    const more = byId("install-overlay-more");
+    if (more) {
+      more.hidden = !details;
+      more.open = false;
+      byId("install-overlay-more-text").textContent = details || "";
+    }
     const footer = byId("install-overlay-footer");
     if (footer) footer.hidden = !(closable || actionHandler);
     const actionBtn = byId("install-overlay-action-btn");
@@ -3986,9 +4014,10 @@
   async function waitForInstallerRestart(launch) {
     const logHint = launch && launch.log ? `Журнал установки: ${launch.log}` : "";
     showInstallOverlay(
-      "Идёт установка обновления. Диспетчер остановится и поднимется заново — страница переподключится сама.",
+      "Идёт установка обновления — страница переподключится сама.",
       INSTALL_CLOSE_APPS_NOTE,
-      false
+      false, "", null,
+      INSTALL_CLOSE_APPS_DETAILS
     );
     const startedAt = Date.now();
     const deadline = startedAt + INSTALL_WAIT_MS;
@@ -4003,9 +4032,10 @@
           if (launched && launched.running === false && Date.now() - startedAt > INSTALL_EXIT_GRACE_MS) {
             showInstallOverlay(
               "Установщик завершился, а диспетчер не перезапускался — обновление, скорее всего, не установлено.",
-              "Частая причина — открытый Claude Desktop (MCP-сервер занят). Закройте его и повторите «Установить обновление». " +
-                (launched.log ? `Журнал установки: ${launched.log}` : logHint),
-              true
+              "Закройте Claude Desktop и повторите «Установить».",
+              true, "", null,
+              "Частая причина — открытый Claude Desktop (MCP-сервер занят). " +
+                (launched.log ? `Журнал установки: ${launched.log}` : logHint)
             );
             return;
           }
@@ -4025,9 +4055,10 @@
         if (!unauthorizedSince) unauthorizedSince = Date.now();
         if (Date.now() - unauthorizedSince > INSTALL_SESSION_WAIT_MS) {
           showInstallOverlay(
-            "Обновление установлено, диспетчер перезапущен — он открылся в новой вкладке браузера.",
-            "Эту вкладку можно закрыть. Если новой вкладки нет — откройте дашборд ярлыком «BPMkit — диспетчер стендов».",
-            true
+            "Обновление установлено — диспетчер открылся в новой вкладке.",
+            "Эту вкладку можно закрыть.",
+            true, "", null,
+            "Если новой вкладки нет — откройте дашборд ярлыком «BPMkit — диспетчер стендов»."
           );
           return;
         }
@@ -4035,8 +4066,9 @@
     }
     showInstallOverlay(
       "Не дождались перезапуска диспетчера после установки.",
-      (logHint ? logHint + ". " : "") + "Откройте дашборд ярлыком «BPMkit — диспетчер стендов» и проверьте версию в «О программе».",
-      true
+      "Откройте диспетчер ярлыком и проверьте версию в «О программе».",
+      true, "", null,
+      `Ярлык «BPMkit — диспетчер стендов». ${logHint}`.trim()
     );
   }
 
@@ -4089,26 +4121,28 @@
   function showHubUpdateFailed(launch, reason) {
     const log = launch && launch.log ? ` Журнал: ${launch.log}.` : "";
     const text = "Обновление диспетчера не удалось.";
-    const hint = `Причина: ${reason || "неизвестна"}.${log}`;
+    const details = `Причина: ${reason || "неизвестна"}.${log}`;
     const openUpdates = async () => {
       if ((await probeHubByCookie()) === "ok") {
         rememberPendingHubUpdate();
         window.location.reload();
         return;
       }
-      showInstallOverlay(text, `${hint} Эта вкладка потеряла связь с диспетчером: откройте его ` +
-        `${HUB_SHORTCUT_HINT} и нажмите «Обновления» → «Обновить установщиком».`,
-        true, "Обновить установщиком", openUpdates);
+      showInstallOverlay(text, "Вкладка потеряла связь: откройте диспетчер " +
+        `${HUB_SHORTCUT_HINT} → «Обновления».`,
+        true, "Обновить установщиком", openUpdates, details);
     };
-    showInstallOverlay(text, hint, true, "Обновить установщиком", openUpdates);
+    showInstallOverlay(text, "Нажмите «Обновить установщиком».", true,
+      "Обновить установщиком", openUpdates, details);
   }
 
   async function waitForHubRestart(launch) {
     const logHint = launch && launch.log ? `Журнал: ${launch.log}` : "";
     showInstallOverlay(
-      "Диспетчер обновляется: сейчас он завершится и перезапустится — страница переподключится сама.",
-      logHint,
-      false
+      "Диспетчер обновляется — страница переподключится сама.",
+      "",
+      false, "", null,
+      logHint
     );
     rememberPendingHubUpdate();
     const deadline = Date.now() + HUB_SELF_UPDATE_WAIT_MS;
@@ -4135,9 +4169,10 @@
     }
     if (outcome.state === "ok") {
       showInstallOverlay(
-        "Диспетчер обновлён и перезапущен — он открылся в новой вкладке браузера.",
-        `Эту вкладку можно закрыть. Если новой вкладки нет — откройте диспетчер ${HUB_SHORTCUT_HINT}.`,
-        true);
+        "Диспетчер обновлён и перезапущен — он открылся в новой вкладке.",
+        "Эту вкладку можно закрыть.",
+        true, "", null,
+        `Если новой вкладки нет — откройте диспетчер ${HUB_SHORTCUT_HINT}.`);
       return;
     }
     if (outcome.state === "failed") {
@@ -4148,12 +4183,12 @@
       unauthorizedSince
         ? "Диспетчер перезапущен, но узнать, установилась ли новая версия, не удалось."
         : "Не дождались перезапуска диспетчера — обновился ли он, неизвестно.",
-      (logHint ? logHint + ". " : "") +
-        `Откройте диспетчер ${HUB_SHORTCUT_HINT}: версия и причина отказа, если она есть, — в окне ` +
-        "«Обновления». Если он не запускается — запустите установщик BPMkit.",
+      "Нажмите «Проверить». Не запускается — запустите установщик BPMkit.",
       true,
       "Проверить",
-      () => { window.location.reload(); }
+      () => { window.location.reload(); },
+      `Откройте диспетчер ${HUB_SHORTCUT_HINT}: версия и причина отказа, если она есть, — в окне ` +
+        `«Обновления». ${logHint}`.trim()
     );
   }
 
@@ -4203,11 +4238,12 @@
       // Явный оверлей с кнопкой «Проверить» вместо молчаливой ошибки.
       closeUpdatesDialog();
       showInstallOverlay(
-        "Не удалось получить подтверждение от диспетчера — возможно, он уже перезапускается.",
-        describeApiError(e) + ". Проверьте, открылся ли диспетчер заново, и обновите страницу.",
+        "Диспетчер не подтвердил обновление — возможно, он уже перезапускается.",
+        "Нажмите «Проверить».",
         true,
         "Проверить",
-        () => { window.location.reload(); }
+        () => { window.location.reload(); },
+        `${describeApiError(e)}. Проверьте, открылся ли диспетчер заново, и обновите страницу.`
       );
       return;
     } finally {
@@ -4252,7 +4288,8 @@
     const confirmed = await styledConfirm(
       "Установить обновление",
       `${installerPreviewText(status, staged)} ${INSTALL_CLOSE_APPS_NOTE}`,
-      "Установить"
+      "Установить",
+      INSTALL_CLOSE_APPS_DETAILS
     );
     if (!confirmed) return;
     companionBusy = true;
@@ -4265,7 +4302,7 @@
       launched = (data && data.result) || {};
       rememberPendingInstall(status, staged);
     } catch (e) {
-      errorEl.textContent = describeApiError(e);
+      setNote(errorEl, describeApiError(e));
     } finally {
       companionBusy = false;
       clearButtonBusy(btn);
@@ -4426,10 +4463,11 @@
     });
   }
 
-  function setDetail(id, text) {
+  function setDetail(id, text, title) {
     const node = byId(id);
     if (!node) return;
     node.textContent = text || "";
+    node.title = (text && title) || "";
     node.hidden = !text;
   }
 
@@ -4447,6 +4485,8 @@
   // сервером и остановленный цикл канала.
   let patternsIndexDetail = "";
   let patternsCycleDetail = "";
+  let patternsIndexHint = "";
+  let patternsCycleHint = "";
 
   /** Более свежий из двух снимков счётчика (по `checked_at`, ISO-метки UTC одного вида). */
   function newerPatternsStats(a, b) {
@@ -4459,7 +4499,7 @@
   function patternsIndexReason(index) {
     const ix = index || {};
     if (ix.status === "stale") {
-      return `Индекс паттернов устарел: ${String(ix.detail || "не совпадает с сервером")}`;
+      return "Индекс паттернов устарел — нажмите «Проверить обновления».";
     }
     if (ix.status === "not_published") {
       return "Индекс паттернов на сервере ещё не опубликован издателем";
@@ -4475,7 +4515,10 @@
     if (!metaEl) return;
     const s = server || {};
     const ix = s.index || {};
-    metaEl.textContent = s.line || "Паттерны: проверяем сервер…";
+    const line = s.line || "Паттерны: проверяем сервер…";
+    // в узкой колонке строки — две строки; полная фраза подсказкой.
+    metaEl.textContent = line.replace(/, доступ по лицензии$/, "");
+    metaEl.title = line;
     if (ix.status === "ok") {
       setChip("upd-patterns-chip", "ok", "актуален", "");
     } else if (s.refreshing) {
@@ -4492,12 +4535,15 @@
       setChip("upd-patterns-chip", null, "", "");
     }
     patternsIndexDetail = patternsIndexReason(ix);
+    patternsIndexHint = ix.status === "stale" ? String(ix.detail || "не совпадает с сервером") : "";
     renderPatternsDetail();
   }
 
   function renderPatternsDetail() {
+    // Видна одна причина (плашка — две строки), остальное — в подсказке.
     const parts = [patternsIndexDetail, patternsCycleDetail].filter(Boolean);
-    setDetail("upd-patterns-detail", parts.join(" · "));
+    const hints = [patternsIndexHint, parts[1], patternsCycleHint].filter(Boolean);
+    setDetail("upd-patterns-detail", parts[0] || "", hints.join(" · "));
   }
 
   function renderPatternsRow(status) {
@@ -4509,7 +4555,8 @@
     const reason = !failed ? "" : (cycle.halted
       ? (cycle.halt_reason || "повторы остановлены до вмешательства")
       : (String(block.detail || "") || "ошибка обновления индекса"));
-    patternsCycleDetail = reason ? `Индекс разделов не обновлён: ${reason}` : "";
+    patternsCycleDetail = reason ? "Индекс разделов не обновлён — нажмите «Проверить обновления»." : "";
+    patternsCycleHint = reason;
     renderPatternsServer(newerPatternsStats(patternsStatsLive, block.server || null));
   }
 
@@ -4566,6 +4613,7 @@
       stageLabel: "Скачать",
       stageState: "",
       detail: "",
+      hint: "",
       rollback: !!rel.rollback_available && !hasNew,
     };
     if (!view.stage) return view;
@@ -4578,14 +4626,18 @@
       view.stageState = "error";
       view.stageLabel = "Повторить";
       const reason = String(rel.detail || "").trim() || "причина не сообщена";
-      view.detail = `Версия ${latest} не скачана: ${reason}` + (progress ? ` (${progress})` : "");
+      view.detail = `Версия ${latest} не скачана — нажмите «Повторить».`;
+      view.hint = reason + (progress ? ` (${progress})` : "");
     } else if (done > 0) {
       view.stageState = "partial";
       view.stageLabel = "Докачать";
-      view.detail = `Версия ${latest}: ${progress}.`;
+      view.detail = `Версия ${latest}: скачано ${formatMegabytes(done)}` +
+        `${total > done ? ` из ${formatMegabytes(total)}` : ""} — нажмите «Докачать».`;
+      view.hint = "Докачка продолжится с места остановки.";
     } else {
       view.stageState = "pending";
-      view.detail = `Версия ${latest} ещё не скачана — нажмите «Скачать»; установка станет доступна после проверки файла.`;
+      view.detail = `Версия ${latest} ещё не скачана — нажмите «Скачать».`;
+      view.hint = "Установка станет доступна после проверки файла.";
     }
     return view;
   }
@@ -4939,7 +4991,7 @@
     } else if (staged) {
       setChip("upd-mcp-chip", "new", `доступна ${staged}`, "");
     } else if (view.stageState === "error") {
-      setChip("upd-mcp-chip", "err", "не скачана", view.detail);
+      setChip("upd-mcp-chip", "err", "не скачана", view.hint || view.detail);
     } else if (hasNew) {
       setChip("upd-mcp-chip", "new", `доступна ${latest}`, "");
     } else if (rel.status === "error") {
@@ -4950,9 +5002,10 @@
       setChip("upd-mcp-chip", null, "", "");
     }
 
-    setDetail("upd-mcp-detail", view.stage
-      ? view.detail
-      : (rel.status === "error" ? String(rel.detail || "") : ""));
+    const checkFailed = "Проверка не удалась — нажмите «Проверить обновления».";
+    setDetail("upd-mcp-detail",
+      view.stage ? view.detail : (rel.status === "error" && rel.detail ? checkFailed : ""),
+      view.stage ? view.hint : String(rel.detail || ""));
 
     // Вторая строка — «▸ Что нового в X · после установки перезапустите Claude
     // Desktop» — только при доступной версии (макет владельца): длинные абзацы
@@ -4993,7 +5046,12 @@
     if (runtimeEl) {
       // старая версия -- плашка ниже говорит то же самое, строку не дублируем.
       runtimeEl.hidden = !view2.line || view2.state === "stale";
-      runtimeEl.textContent = view2.line;
+      // колонка строки узкая: длинное — коротко, полная фраза в подсказке.
+      const shortLine = view2.state === "not_running"
+        ? "Не запущен: запустится вместе с ИИ-хостом, перезапуск не нужен."
+        : `${view2.line.split(" в ")[0]}.`;
+      runtimeEl.textContent = view2.line.length > 70 ? shortLine : view2.line;
+      runtimeEl.title = view2.line.length > 70 ? view2.line : "";
     }
     if (view2.state === "stale" && !hasNew && rel.status !== "error") {
       setChip("upd-mcp-chip", null, "работает старая", view2.staleText);
@@ -5002,9 +5060,10 @@
     note.hidden = !rel.restart_required;
     if (rel.restart_required) {
       byId("upd-restart-title").textContent = "Работает старая версия MCP";
-      byId("upd-restart-detail").textContent = view2.state === "stale"
-        ? `: ${view2.staleText}. Перезапустите этот хост или нажмите «Перезапустить MCP».`
-        : ": перезапустите ИИ-хост, в котором работает MCP, или нажмите «Перезапустить MCP».";
+      const restartDetail = byId("upd-restart-detail");
+      restartDetail.textContent = ": перезапустите ИИ-хост.";
+      restartDetail.title = (view2.state === "stale" ? `${view2.staleText}. ` : "") +
+        "Перезапустите хост, где работает MCP, или нажмите «Перезапустить MCP» на странице «MCP-сервер».";
     }
     renderMcpChip();
 
@@ -5370,15 +5429,22 @@
       }
       const failText = byId("upd-hub-selfupdate-fail-text");
       if (failText) {
+        failText.textContent = selfUpdateLost
+          ? `Работает прежняя ${current}. Нажмите «Обновить установщиком».`
+          : "Нажмите «Обновить установщиком».";
+      }
+      const failMore = byId("upd-hub-selfupdate-fail-more");
+      if (failMore) {
         const logText = `Журнал: ${(hub.self_update_launched && hub.self_update_launched.log) || "—"}`;
-        failText.textContent = selfUpdateFailed
+        failMore.textContent = selfUpdateFailed
           ? `${outcome.reason || "неизвестная причина"}. ${logText}`
-          : selfUpdateLost ? `Работает прежняя версия ${current}. ${logText}` : "";
+          : logText;
       }
     }
     const installerBtn = byId("upd-hub-installer-btn");
     if (installerBtn) installerBtn.hidden = !(selfUpdateFailed || selfUpdateLost);
-    setDetail("upd-hub-detail", hub.status === "error" ? String(hub.detail || "") : "");
+    setDetail("upd-hub-detail", hub.status === "error" && hub.detail
+      ? "Проверка не удалась — нажмите «Проверить обновления»." : "", String(hub.detail || ""));
   }
 
   // --- карточка «Скиллы и плагин» (kind=skills) ---
@@ -5451,7 +5517,8 @@
     const stageBtn = byId("upd-skills-stage-btn");
     if (stageBtn) stageBtn.hidden = !(hasNew && !staged);
 
-    setDetail("upd-skills-detail", skl.status === "error" ? String(skl.detail || "") : "");
+    setDetail("upd-skills-detail", skl.status === "error" && skl.detail
+      ? "Проверка не удалась — нажмите «Проверить обновления»." : "", String(skl.detail || ""));
   }
 
   // --- «Диспетчер стендов» по PyPI в СВОБОДНОЙ редакции (нет лицензии/
@@ -5489,7 +5556,9 @@
     } else {
       setChip("upd-self-chip", null, "", "");
     }
-    setDetail("upd-self-detail", data && data.error ? String(data.error) : "");
+    setDetail("upd-self-detail",
+      data && data.error ? "Проверка не удалась — нажмите «Проверить обновления»." : "",
+      data && data.error ? String(data.error) : "");
 
     const pipBox = byId("upd-self-pip");
     const pipCmd = byId("upd-self-pip-cmd");
@@ -5512,8 +5581,7 @@
       renderUpdatesBadge(lastCompanionStatus);
     } catch (e) {
       if (!quiet) {
-        const errorEl = byId("updates-error");
-        if (errorEl) errorEl.textContent = describeApiError(e);
+        setNote(byId("updates-error"), describeApiError(e));
       }
     }
   }
@@ -5531,7 +5599,7 @@
       // «проверено …» показывает строка updates-checked-at — второй раз не пишем.
       applyUpdatesEditionView();
     } catch (e) {
-      if (errorEl) errorEl.textContent = describeApiError(e);
+      setNote(errorEl, describeApiError(e));
     } finally {
       clearButtonBusy(btn);
     }
@@ -5679,7 +5747,7 @@
         errorEl.textContent = "";
         return;
       }
-      if (!quiet) errorEl.textContent = describeApiError(e);
+      if (!quiet) setNote(errorEl, describeApiError(e));
     }
   }
 
@@ -5731,7 +5799,7 @@
         renderCompanionStatus(data.status);
       }
     } catch (e) {
-      errorEl.textContent = describeApiError(e);
+      setNote(errorEl, describeApiError(e));
     } finally {
       companionBusy = false;
       clearButtonBusy(btn);

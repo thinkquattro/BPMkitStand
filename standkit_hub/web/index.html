@@ -242,6 +242,7 @@
       <div class="modal-body">
         <p id="install-overlay-text">Идёт установка обновления. Страница переподключится сама.</p>
         <p class="modal-note" id="install-overlay-hint" hidden></p>
+        <details class="upd-more" id="install-overlay-more" hidden><summary>Подробнее</summary><p id="install-overlay-more-text"></p></details>
       </div>
       <div class="modal-footer" id="install-overlay-footer" hidden>
         <button id="install-overlay-action-btn" type="button" hidden>Продолжить</button>
@@ -603,6 +604,7 @@
       </div>
       <div class="modal-body">
         <p id="confirm-modal-text"></p>
+        <details class="upd-more" id="confirm-modal-more" hidden><summary>Подробнее</summary><p id="confirm-modal-more-text"></p></details>
       </div>
       <div class="modal-footer">
         <button id="confirm-modal-cancel-btn" type="button" class="secondary">Отмена</button>
@@ -1499,6 +1501,7 @@
              сводка лицензии ещё не пришла и окно в свободном виде. -->
         <div class="upd-restart upd-hub-fail" id="upd-hub-selfupdate-fail" hidden>
           <strong id="upd-hub-selfupdate-fail-title">Обновление диспетчера не удалось.</strong> <span id="upd-hub-selfupdate-fail-text"></span>
+          <details class="upd-more"><summary>Подробнее</summary><span id="upd-hub-selfupdate-fail-more"></span></details>
           <button type="button" class="secondary" id="upd-hub-installer-btn" data-companion-action="stage_installer" hidden>Обновить установщиком</button>
         </div>
 
@@ -1545,12 +1548,12 @@
               <div class="upd-meta" id="upd-installer-preview" hidden></div>
               <div class="upd-detail" id="upd-installer-detail" hidden></div>
               <div class="upd-restart" id="upd-restart-note" hidden>
-                <strong id="upd-restart-title">Работает старая версия MCP</strong><span id="upd-restart-detail">: перезапустите хост, в котором он работает, или нажмите «Перезапустить MCP» в настройках.</span> <button type="button" class="link-btn" data-open-pane="mcp">Открыть «MCP-сервер»</button>
+                <strong id="upd-restart-title">Работает старая версия MCP</strong><span id="upd-restart-detail">: перезапустите ИИ-хост.</span> <button type="button" class="link-btn" data-open-pane="mcp">Открыть «MCP-сервер»</button>
               </div>
               <!-- Вторая строка: подсказка о перезапуске. «Что нового» — кнопкой у версии
                    (правка владельца 02.10.2026), содержимое — модалка #whatsnew-overlay. -->
               <div class="upd-sub" id="upd-mcp-sub" hidden>
-                <span id="upd-mcp-restart-hint" hidden>после установки перезапустите ИИ-хост, если MCP в нём работает</span>
+                <span id="upd-mcp-restart-hint" hidden title="Если MCP работает в этом хосте">после установки перезапустите ИИ-хост</span>
               </div>
             </div>
             <div class="upd-status">
@@ -1593,8 +1596,8 @@
               <!-- exe-сборка (установщик BPMkit) — pip не показывается вовсе;
                    когда каналу ставить нечего — эта подсказка. -->
               <div class="upd-sub upd-sub-inline" id="upd-hub-installer-note" hidden>Обновление — установщиком BPMkit</div>
-              <div class="upd-restart" id="upd-hub-wait-note" hidden>
-                <strong>Диспетчер обновляется…</strong><span> сейчас он завершится и перезапустится новой версией — окно обновится само.</span>
+              <div class="upd-restart" id="upd-hub-wait-note" hidden title="Сейчас диспетчер завершится и перезапустится новой версией">
+                <strong>Диспетчер обновляется…</strong><span> окно обновится само.</span>
               </div>
             </div>
             <div class="upd-status">
