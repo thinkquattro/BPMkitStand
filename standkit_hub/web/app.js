@@ -3694,15 +3694,27 @@
     }
   }
 
+  // нужны ли права самой установке: каталог установки не пишется без них
+  // («для всех», GET /api/hub/elevation) либо тихая установка уже отказала
+  // elevation_required, а названная в отказе версия ещё не стоит. При установке
+  // «для меня» -- нет.
+  function installNeedsAdmin() {
+    if (lastElevationData && lastElevationData.install_needs_admin === true) return true;
+    const rel = releasesBlock(lastCompanionStatus);
+    const event = rel.last_auto_event;
+    if (!event || event.kind !== "elevation_required") return false;
+    return !(event.to && rel.current_version && !isNewerVersion(event.to, rel.current_version));
+  }
+
   // предупреждение в окне «Обновления», что установке могут
   // понадобиться права администратора, и кнопка перезапуска с ними. Показ
   // решает по ПОСЛЕДНЕМУ ответу GET /api/hub/elevation (lastElevationData),
-  // а не по догадке: без прав и с возможностью перезапуска — предупреждаем.
+  // а не по догадке: права нужны установке, их нет и перезапуск возможен.
   function renderUpdatesElevationWarning() {
     const banner = byId("upd-elevation-warning");
     if (!banner) return;
     const data = lastElevationData;
-    banner.hidden = !(data && data.elevated === false && data.can_restart);
+    banner.hidden = !(data && data.elevated === false && data.can_restart && installNeedsAdmin());
   }
 
   /** «обновлено 2 ч назад» / «обновлено 08.09.2026 13:40» — по возрасту метки. */

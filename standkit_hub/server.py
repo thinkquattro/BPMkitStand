@@ -61,6 +61,7 @@ import mimetypes
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 from datetime import timezone
@@ -80,6 +81,7 @@ from standkit.lifecycle import AdoptionRequired, AdoptionUnavailable, LifecycleE
 from standkit.models import HostKind, ProbeState, Stand, Transport
 from standkit.registry import Registry, RegistryError, default_registry_path
 from standkit.secrets import SecretError, delete_secret, has_secret, set_secret
+from standkit.tempfiles import create_exclusive
 from standkit_hub import bpmkit_cookbook as _bpmkit_cookbook
 from standkit_hub import consent_api
 from standkit_hub import diag_api
@@ -1117,6 +1119,38 @@ def companion_update_mode_error(section: object) -> str:
         return ""
     return ("поле companion.update_mode: ожидается одно из "
             + ", ".join(UPDATE_MODES))
+
+
+def _install_needs_admin() -> bool:
+    """Нужны ли права администратора установке обновления (GAP-1895).
+
+    Да -- только если каталог установки BPMkit не пишется процессом диспетчера
+    (установка «для всех пользователей» в Program Files); при установке «для меня»
+    он в профиле пользователя. Проверяется созданием файла: ``os.access`` на Windows
+    ACL каталога не читает. Каталог -- того exe, из которого запущен диспетчер, иначе
+    найденной установки. Установки не нашли или не смогли проверить -- нет.
+    """
+    try:
+        if _installed_exe.is_frozen_hub_executable(sys.executable):
+            directory = os.path.dirname(sys.executable)
+        else:
+            dirs = _installed_exe.install_dirs()
+            if not dirs:
+                return False
+            directory = dirs[0]
+        if not os.path.isdir(directory):
+            return False
+        fd, name = create_exclusive(directory, prefix=".bpmkit-hub-write-probe-", attempts=3)
+    except PermissionError:
+        return True
+    except Exception:  # noqa: BLE001 -- best-effort: без признака не тревожим
+        return False
+    try:
+        os.close(fd)
+        os.unlink(name)
+    except OSError:
+        pass
+    return False
 
 
 def companion_patterns_summary(status: object) -> Optional[dict]:
@@ -2838,15 +2872,18 @@ def make_handler(
             у кого — см. ``_watch_restart_result``).
             """
             can_restart, reason = _elevation.can_restart_elevated()
+            elevated = _platform.is_elevated()
             with self.server.restart_lock:
                 restart_state = dict(self.server.restart_state) if self.server.restart_state else None
             self._send_json(
                 200,
                 {
                     "supported": _elevation.elevation_supported(),
-                    "elevated": _platform.is_elevated(),
+                    "elevated": elevated,
                     "can_restart": can_restart,
                     "reason": reason,
+                    # Пробу записи делаем только без прав: с ними вопроса нет.
+                    "install_needs_admin": elevated is False and _install_needs_admin(),
                     "user": _platform.current_user_name(),
                     "restart": restart_state,
                 },

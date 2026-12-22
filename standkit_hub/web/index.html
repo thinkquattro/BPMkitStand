@@ -1486,7 +1486,8 @@
 
         <!-- предупреждение, что установке обновлений могут понадобиться
              права администратора, и кнопка перезапуска с ними (показ — app.js::
-             renderUpdatesElevationWarning по GET /api/hub/elevation). -->
+             renderUpdatesElevationWarning по GET /api/hub/elevation; только когда права
+             нужны самой установке, при установке «для меня» скрыто). -->
         <div class="upd-elevation" id="upd-elevation-warning" hidden>
           <span>Для установки обновлений могут потребоваться права администратора.</span>
           <button type="button" class="secondary" id="upd-elevation-restart-btn">Перезапустить с правами администратора</button>

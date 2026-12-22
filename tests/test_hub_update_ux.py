@@ -494,3 +494,45 @@ def test_updates_window_one_install_button_and_no_stale_lines_via_node(tmp_path)
     assert r["decisionStale"] == "" and r["decisionNew"] == "ring 1.5.124"
     assert r["eventStale"].startswith("Последняя автоматическая установка: версия 1.5.91")
     assert "сейчас установлена 1.5.123" in r["eventStale"]
+
+
+@pytest.mark.skipif(NODE_BIN is None, reason="node недоступен в этой среде")
+def test_updates_elevation_warning_only_when_install_needs_admin_via_node(tmp_path):
+    """GAP-1895: при установке «для меня» плашки нет; «для всех» и после отказа
+    elevation_required -- есть, пока названная в отказе версия не установлена."""
+    import subprocess
+    js = _read_js()
+    names = ("releasesBlock", "parseVersion", "compareVersions", "isNewerVersion",
+             "installNeedsAdmin", "renderUpdatesElevationWarning")
+    script = "\n".join([*(_extract_function(js, n) for n in names),
+        "const banner = {hidden: true}; const byId = () => banner;",
+        "let lastElevationData = null, lastCompanionStatus = null;",
+        "const shown = (needs, event, current) => {",
+        "  lastElevationData = {elevated: false, can_restart: true, install_needs_admin: needs};",
+        "  lastCompanionStatus = event ? {state: {releases: {last_auto_event: event, current_version: current}}} : null;",
+        "  renderUpdatesElevationWarning(); return !banner.hidden; };",
+        "const refusal = {kind: 'elevation_required', to: '1.5.130'};",
+        "console.log(JSON.stringify([shown(false), shown(true), shown(false, refusal, '1.5.125'),",
+        "  shown(false, refusal, '1.5.130'), shown(false, {kind: 'applied', to: '1.5.130'}, '1.5.125')]));"])
+    path = tmp_path / "elevation_warning.js"
+    path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([NODE_BIN, str(path)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == [False, True, True, False, False]
+
+
+def test_install_needs_admin_follows_install_dir_write_access(tmp_path, monkeypatch):
+    """GAP-1895: права нужны, только если каталог установки не пишется без повышения."""
+    from standkit_hub import server
+    monkeypatch.setattr(server._installed_exe, "install_dirs", lambda: [str(tmp_path)])
+    assert server._install_needs_admin() is False
+    assert list(tmp_path.iterdir()) == []
+
+    def _denied(*args, **kwargs):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(server, "create_exclusive", _denied)
+    assert server._install_needs_admin() is True
+    monkeypatch.setattr(server._installed_exe, "install_dirs", lambda: [])
+    assert server._install_needs_admin() is False
