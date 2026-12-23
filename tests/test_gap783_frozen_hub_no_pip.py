@@ -38,6 +38,7 @@ FUNCS = (
     "renderHubRow",
     # renderHubRow зовёт хелпер оверлея самообновления (клиент 08.12.2026)
     "hubSelfUpdateWaiting",
+    "hubSelfUpdatePhase",
     "parseVersion",
     "compareVersions",
     "isNewerVersion",

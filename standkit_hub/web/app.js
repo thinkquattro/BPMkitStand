@@ -129,6 +129,7 @@
     });
     const btn = document.getElementById("btn-settings");
     if (btn) btn.classList.toggle("active", target === "settings");
+    if (target === "settings") refreshRemoteStatus(); // раздел «MCP-сервер» мог остаться открытым
   }
 
   function selectSettingsPane(name) {
@@ -138,6 +139,10 @@
     document.querySelectorAll(".settings-pane").forEach((pane) => {
       pane.classList.toggle("active", pane.dataset.pane === name);
     });
+    if (name === "mcp") {
+      refreshMcpOverview(false);
+      refreshRemoteStatus();
+    }
   }
 
   function openSettings(pane) {
@@ -157,6 +162,18 @@
     // «О программе» больше не модалка: та же информация лежит разделом
     // настроек, рядом с версией MCP и путём к CLI.
     document.getElementById("about-btn").addEventListener("click", () => openSettings("about"));
+    // Ссылки «перейти в раздел настроек» (data-open-pane, необязательный data-scroll --
+    // id блока внутри раздела): из окна «Обновления», из раздела «Локальный агент».
+    document.addEventListener("click", (evt) => {
+      const link = evt.target.closest("[data-open-pane]");
+      if (!link) return;
+      closeUpdatesDialog();
+      openSettings(link.dataset.openPane);
+      const target = link.dataset.scroll && byId(link.dataset.scroll);
+      if (target) target.scrollIntoView({ block: "start", behavior: "smooth" });
+    });
+    const chip = byId("mcp-chip");
+    if (chip) chip.addEventListener("click", () => openSettings("mcp"));
     // Любая кнопка «Открыть лицензию» — из баннера, из модалки, откуда угодно.
     document.querySelectorAll("[data-open-license]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -177,7 +194,9 @@
     el.textContent = message;
     el.classList.add("toast-visible");
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove("toast-visible"), 4000);
+    // длинное уведомление («скопировано, вставьте туда-то») живёт дольше короткого.
+    const ms = Math.max(4000, Math.min(12000, String(message || "").length * 70));
+    toastTimer = setTimeout(() => el.classList.remove("toast-visible"), ms);
   }
 
   // Спиннер прямо на нажатой кнопке: действия канала ходят в сеть и занимают
@@ -384,6 +403,7 @@
       renderAboutUpdates(data.edition);
       checkVersionSkew(hubVersion);
       reportInstallOutcome();
+      reportHubUpdateOutcome();
     } catch (e) {
       el.textContent = `ошибка: ${describeApiError(e)}`;
     }
@@ -500,19 +520,20 @@
     // локальные поля (хостинг, каталоги, схема/хост/порт, Redis, движок)
     // для transport=http скрыты; БД — только при «Есть доступ к БД».
     form.querySelectorAll("[data-hide-when-transport]").forEach((el) => {
-      el.hidden = el.dataset.hideWhenTransport === transport;
+      el.hidden = el.dataset.hideWhenTransport.split(" ").includes(transport);
     });
     form.querySelectorAll("[data-db-block]").forEach((el) => {
-      el.hidden = isHttp && !form.elements.namedItem("has_db").checked;
+      // у стенда BPMkit Server локальной БД нет вовсе
+      el.hidden = transport === "server" || (isHttp && !form.elements.namedItem("has_db").checked);
     });
     form.querySelectorAll(".register-conditional[data-when-host-kind]").forEach((el) => {
-      el.hidden = isHttp || el.dataset.whenHostKind !== hostKind;
+      el.hidden = isHttp || transport === "server" || el.dataset.whenHostKind !== hostKind;
     });
     // verify_tls показываем только при stand_scheme=https: на http флаг ничего
     // не меняет и лишь путает. Механика — та же самая, третий
     // атрибут data-when-*, а не отдельная ветка «на новый лад».
     form.querySelectorAll(".register-conditional[data-when-scheme]").forEach((el) => {
-      el.hidden = el.dataset.whenScheme !== scheme;
+      el.hidden = transport === "server" || el.dataset.whenScheme !== scheme;
     });
   }
 
@@ -678,6 +699,10 @@
     "redis_port",
     "agent_url",
     "agent_secret_ref",
+    // стенд BPMkit Server (значение токена сюда не входит -- см. saveServerToken)
+    "server_url",
+    "server_stand",
+    "server_secret_ref",
     // удалённый стенд — адрес одной строкой и учётка администратора
     // (сам пароль — только в хранилище секретов, в форме лишь ссылка на него).
     "stand_url",
@@ -774,6 +799,17 @@
     const pwBox = form.elements.namedItem("db_password_from_config");
     if (pwBox && pwBox.checked && !inHiddenRegisterBlock(pwBox)) payload.db_password_from_config = true;
     return payload;
+  }
+
+  /** Токен стенда BPMkit Server: из защищённого поля прямо в хранилище секретов BPMkit
+   * (ref -- из записи). В тело регистрации и в реестр значение не попадает. */
+  async function saveServerToken(form, saved) {
+    const input = form.elements.namedItem("server_token");
+    const value = input ? input.value.trim() : "";
+    if (input) input.value = "";
+    if (!value || !saved.server_secret_ref) return;
+    const ref = saved.server_secret_ref;
+    await apiSend("POST", `/api/secret/${encodeURIComponent(ref)}`, { value });
   }
 
   /** что не так с формой удалённого стенда до отправки (или ""). */
@@ -1195,9 +1231,14 @@
       submitBtn.disabled = true;
       try {
         const data = await apiSend("POST", editing ? "/api/stand/update" : "/api/stand/register", payload);
-        closeRegisterModal();
         // недоступный публичный адрес -- предупреждение: запись сохранена
-        const warnings = Array.isArray(data.warnings) ? data.warnings : [];
+        const warnings = Array.isArray(data.warnings) ? data.warnings.slice() : [];
+        try {
+          await saveServerToken(form, data);
+        } catch (e) {
+          warnings.push(`Токен не сохранён: ${describeApiError(e)}. Повторите через «Изменить».`);
+        }
+        closeRegisterModal();
         showActionStatus(
           `Стенд ${data.name || payload.name} ${editing ? "обновлён" : "зарегистрирован"}` +
             (warnings.length ? `. ${warnings.join(" ")}` : ""),
@@ -1223,7 +1264,7 @@
   // "Подтвердить" (как было раньше у Стоп/Рестарт/Redis)
   // своё ("Перезапустить"), не меняя остальные вызовы.
 
-  function styledConfirm(title, text, okLabel) {
+  function styledConfirm(title, text, okLabel, details) {
     return new Promise((resolve) => {
       const overlay = document.getElementById("confirm-modal-overlay");
       const okBtn = document.getElementById("confirm-modal-ok-btn");
@@ -1232,6 +1273,12 @@
 
       document.getElementById("confirm-modal-title").textContent = title;
       document.getElementById("confirm-modal-text").textContent = text;
+      const more = document.getElementById("confirm-modal-more");
+      if (more) {
+        more.hidden = !details;
+        more.open = false;
+        document.getElementById("confirm-modal-more-text").textContent = details || "";
+      }
       okBtn.textContent = okLabel || "Подтвердить";
       overlay.hidden = false;
       okBtn.focus();
@@ -1548,36 +1595,46 @@
     return text;
   }
 
-  // Транспорт agent значит «стендом управляет агент на другой машине» — без
-  // имени этой машины строка не отвечает на единственный вопрос, ради которого
-  // на неё смотрят: где стенд физически живёт.
+  // Колонка «Расположение»: где стенд живёт, словами пользователя, а не значением поля
+  // реестра. Пустое поле transport -- локальный стенд (раньше выводилось сырое «local»).
+  // Точный тип и адрес -- в подсказке.
+  function isRemoteNoAgent(s) {
+    return s.transport === "http" || s.transport === "server" || !!s.transport_warning;
+  }
+
   function transportCell(s) {
-    // Транспорт http — удалённый стенд БЕЗ агента. Слово «агент» в
-    // этой строке было прямой дезинформацией: агента нет и не будет, поэтому
-    // пользователь не мог отличить «агент упал» от «агента здесь нет».
-    // Legacy-запись agent без agent_url сервер отдаёт с transport_warning и
-    // remote_host — показываем её как http, но с явным предупреждением, а не
-    // молча (реестр мы не переписывали, и оператор должен знать почему).
-    //
-    // ячейка переносится (td.cell-transport), а не режется многоточием:
-    // вид и хост — отдельные span (перенос встаёт на разделитель «·», а не
-    // посреди слова), бейдж — с новой строки, полный текст — в title.
     const warn = s.transport_warning || "";
-    if (s.transport === "http" || warn) {
+    const transport = s.transport || "local";
+    if (transport === "server") {
+      const url = s.server_url || "";
+      const host = url ? hostOf(url) : "";
+      const title = `Тип: server (стенд BPMkit Server)` + (url ? `. Адрес сервера: ${url}` : "") +
+        ". Локальные проверки и управление процессом недоступны: стендом занимается сервер.";
+      return `<span class="transport-value" title="${escapeAttr(title)}">${transportParts("через Server", host)}</span>`;
+    }
+    if (transport === "http" || warn) {
       const rhost = s.remote_host || (s.http && s.http.url) || "";
       const host = rhost ? hostOf(rhost) : "";
-      const label = "удалённый · http";
-      const full = host ? `${label} · ${host}` : label;
-      const title = warn ? `${full}. ${REMOTE_HTTP_TITLE} ${warn}` : `${full}. ${REMOTE_HTTP_TITLE}`;
+      const url = (s.http && s.http.url) || rhost;
+      const title = `Тип: ${warn ? "agent без адреса (читается как http)" : "http"}` +
+        (url ? `. Адрес: ${url}` : "") + `. ${REMOTE_HTTP_TITLE}` + (warn ? ` ${warn}` : "");
       const badge = warn
         ? `<span class="transport-badge"><span class="badge badge-warn" title="${escapeAttr(warn)}">запись agent без адреса</span></span>`
         : "";
-      return `<span class="transport-value" title="${escapeAttr(title)}">${transportParts(label, host)}</span>${badge}`;
+      return `<span class="transport-value" title="${escapeAttr(title)}">${transportParts("удалённый (веб)", host)}</span>${badge}`;
     }
-    if (s.transport !== "agent") return escapeHtml(s.transport || "—");
-    const host = s.agent || (s.process && s.process.agent) || "";
-    const full = host ? `агент · ${host}` : "агент";
-    return `<span class="transport-value" title="${escapeAttr(full)}">${transportParts("агент", host)}</span>`;
+    if (transport === "agent") {
+      const agent = s.agent || (s.process && s.process.agent) || "";
+      const host = agent ? hostOf(agent) : "";
+      const title = `Тип: agent. Агент: ${agent || "адрес не задан"}`;
+      return `<span class="transport-value" title="${escapeAttr(title)}">${transportParts("удалённый (агент)", host)}</span>`;
+    }
+    if (transport === "local") {
+      const url = (s.http && s.http.url) || "";
+      const title = `Тип: local (стенд на этой машине)` + (url ? `. Адрес: ${url}` : "");
+      return `<span class="transport-value" title="${escapeAttr(title)}">${transportParts("локальный", "")}</span>`;
+    }
+    return `<span class="transport-value" title="${escapeAttr("Тип: " + transport)}">${transportParts(transport, "")}</span>`;
   }
 
   /** «вид» и «хост» двумя блочными span: вид — первая строка, хост — вторая с
@@ -1593,9 +1650,9 @@
     // Имя базы из реестра у стенда без агента — ничем не
     // подтверждённая строка: её состояние никто не проверял. Показывать её
     // цветом пробы значит выдавать запись реестра за факт.
-    if (s.transport === "http" || s.transport_warning) {
+    if (isRemoteNoAgent(s)) {
       return `<span class="value-cell value-skipped" title="${escapeAttr(
-        "не проверяется без агента"
+        s.transport === "server" ? "стенд BPMkit Server: с этой машины не проверяется" : "не проверяется без агента"
       )}">—</span>`;
     }
     const db = s.db || {};
@@ -1615,9 +1672,9 @@
   // жёстко зашитым «Redis не настроен у стенда». Этот текст остался фолбэком
   // на случай ответа без reason (старый агент или снапшот без проб).
   function redisCell(redis, stand) {
-    if (stand && (stand.transport === "http" || stand.transport_warning)) {
+    if (stand && isRemoteNoAgent(stand)) {
       return `<span class="value-cell value-skipped" title="${escapeAttr(
-        "не проверяется без агента"
+        stand.transport === "server" ? "стенд BPMkit Server: с этой машины не проверяется" : "не проверяется без агента"
       )}">—</span>`;
     }
     const num = redis && redis.number;
@@ -1713,24 +1770,74 @@
     "Стенд запущен вне диспетчера: pid неизвестен. Стоп/Рестарт спросят подтверждение, " +
     "чтобы взять процесс под управление.";
 
+  /** «проверено N мин назад» по ISO-времени пробы. */
+  function checkedAgo(iso) {
+    if (!iso) return "";
+    const t = new Date(iso).getTime();
+    if (Number.isNaN(t)) return "";
+    const min = Math.max(0, Math.round((Date.now() - t) / 60000));
+    return min < 1 ? "проверено только что" : `проверено ${min} мин назад`;
+  }
+
+  /** Код ответа из причины HTTP-пробы («сервер ответил 502») либо "". */
+  function httpCode(reason) {
+    const m = /ответил\s+(\d{3})/.exec(String(reason || ""));
+    return m ? m[1] : "";
+  }
+
+  function stateHtml(kind, text, title, sub, href) {
+    const label = href
+      ? `<a class="value-link" href="${escapeAttr(href)}" target="_blank" rel="noopener">${escapeHtml(text)}</a>`
+      : escapeHtml(text);
+    return `<span class="state-cell state-${kind}" title="${escapeAttr(title || "")}">` +
+      `<span class="state-line"><span class="state-dot" aria-hidden="true"></span>${label}</span>` +
+      (sub ? `<span class="state-sub">${escapeHtml(sub)}</span>` : "") + "</span>";
+  }
+
+  // Колонка «Состояние»: процесс и HTTP-проба одной фразой (колонки HTTP больше нет).
+  // Детали (причина пробы, адрес, pid-источник) -- в подсказке.
   function processCell(s) {
     if (startingStands.has(s.name)) {
       return '<span class="process-starting"><span class="mini-spinner" aria-hidden="true"></span>Запускается…</span>';
     }
     const process = s.process || {};
+    const http = s.http || {};
     const servicesDown = Array.isArray(process.services_down) ? process.services_down : [];
     if (servicesDown.length) {
-      // Службы IIS (WAS/W3SVC) остановлены: это не «сайт погашен» и тем более не up
-      // (порт держит http.sys) — отдельный бейдж, что делать — в подсказке.
       const title = process.reason ||
         `Остановлены службы IIS (${servicesDown.join(", ")}): поднимите их от имени администратора`;
       return `<span class="badge badge-warn badge-iis-services" title="${escapeAttr(title)}">службы IIS остановлены</span>`;
     }
-    let html = processBadge(process.state);
-    if (process.reason) {
-      // Причина от бэкенда хостинга (IIS: сайт/пул остановлен, порт держит
-      // http.sys) — иначе наружу уходил бы один неинформативный "down".
-      html = `<span title="${escapeAttr(process.reason)}">${html}</span>`;
+    const details = [http.url ? `Адрес: ${http.url}` : "", process.reason || "", http.reason || ""]
+      .filter(Boolean).join(". ");
+    if (http.state === PENDING_STATE && (isRemoteNoAgent(s) || process.state === PENDING_STATE)) {
+      return stateHtml("pending", PENDING_LABEL, details);
+    }
+    if (isRemoteNoAgent(s)) {
+      const sub = checkedAgo(s.checked_at);
+      if (http.state === "ok") return stateHtml("ok", "отвечает", details, sub, http.url);
+      if (http.state === "down") {
+        const code = httpCode(http.reason);
+        return stateHtml("down", `не отвечает${code ? " " + code : ""}`, details, sub);
+      }
+      return stateHtml("unknown", "нет данных", details || "проверка ещё не выполнялась", sub);
+    }
+    let html;
+    if (process.state === "ok" && http.state === "ok") {
+      html = stateHtml("ok", "работает · сайт отвечает", details, "", http.url);
+    } else if (process.state === "ok" && http.state === "down") {
+      const code = httpCode(http.reason);
+      html = stateHtml("warn", `процесс жив · сайт не отвечает${code ? " " + code : ""}`, details);
+    } else if (process.state === "ok") {
+      html = stateHtml("ok", "работает", details, "", http.url);
+    } else if (process.state === "down" && http.state === "ok") {
+      html = stateHtml("warn", "сайт отвечает · процесс не найден", details, "", http.url);
+    } else if (process.state === "down") {
+      html = stateHtml("idle", "остановлен", details);
+    } else if (process.state === PENDING_STATE) {
+      html = stateHtml("pending", PENDING_LABEL, details);
+    } else {
+      html = stateHtml("unknown", "нет данных", details);
     }
     if (process.external) {
       html += ` <span class="badge badge-external" title="${escapeAttr(ICON_EXTERNAL_TITLE)}">вне диспетчера</span>`;
@@ -1746,7 +1853,10 @@
     // Удалённый стенд без агента: кнопки процесса не «пока серые»,
     // а неприменимы в принципе — активная кнопка, которая ничего не может
     // сделать, и была жалобой владельца.
-    const noAgent = s.transport === "http" || !!s.transport_warning;
+    const noAgent = isRemoteNoAgent(s);
+    const naTitle = s.transport === "server"
+      ? "стенд BPMkit Server: управление процессом с этой машины недоступно"
+      : NO_AGENT_TITLE;
     const startDisabled = noAgent || processState === "ok" || isStarting;
     const stopDisabled = noAgent || processState === "down";
     const restartDisabled = noAgent || processState === "down";
@@ -1754,17 +1864,18 @@
     const redisKnown = redisNumber !== null && redisNumber !== undefined;
     const redisDisabled = noAgent || !redisKnown;
     const redisTitle = noAgent
-      ? NO_AGENT_TITLE
+      ? naTitle
       : redisKnown
       ? "Очистить Redis"
       : "redis не настроен у стенда";
     const name = escapeHtml(s.name);
     return `
-      <button class="icon-btn icon-btn-play" data-action="start" data-name="${name}" title="${escapeAttr(noAgent ? NO_AGENT_TITLE : "Запустить")}"${startDisabled ? " disabled" : ""}>${ICON_PLAY}</button>
-      <button class="icon-btn icon-btn-stop" data-action="stop" data-name="${name}" title="${escapeAttr(noAgent ? NO_AGENT_TITLE : "Остановить")}"${stopDisabled ? " disabled" : ""}>${ICON_STOP}</button>
-      <button class="icon-btn icon-btn-restart" data-action="restart" data-name="${name}" title="${escapeAttr(noAgent ? NO_AGENT_TITLE : "Перезапустить")}"${restartDisabled ? " disabled" : ""}>${ICON_RESTART}</button>
+      <button class="icon-btn icon-btn-play" data-action="start" data-name="${name}" title="${escapeAttr(noAgent ? naTitle : "Запустить")}"${startDisabled ? " disabled" : ""}>${ICON_PLAY}</button>
+      <button class="icon-btn icon-btn-stop" data-action="stop" data-name="${name}" title="${escapeAttr(noAgent ? naTitle : "Остановить")}"${stopDisabled ? " disabled" : ""}>${ICON_STOP}</button>
+      <button class="icon-btn icon-btn-restart" data-action="restart" data-name="${name}" title="${escapeAttr(noAgent ? naTitle : "Перезапустить")}"${restartDisabled ? " disabled" : ""}>${ICON_RESTART}</button>
       <button class="icon-btn icon-btn-redis" data-action="redis-clear" data-name="${name}" title="${escapeHtml(redisTitle)}"${redisDisabled ? " disabled" : ""}>${ICON_REDIS_CLEAR}</button>
       <button class="icon-btn icon-btn-edit" data-action="edit" data-name="${name}" title="Изменить настройки стенда">${ICON_EDIT}</button>
+      ${noAgent ? `<button class="icon-btn icon-btn-probe" data-action="probe" data-name="${name}" title="Обновить: проверить стенд сейчас (удалённые проверяются раз в 10 минут)">${ICON_RESTART}</button>` : ""}
     `;
   }
 
@@ -1894,7 +2005,6 @@
         <td>${standNameCell(s)}</td>
         <td class="cell-transport">${transportCell(s)}</td>
         <td>${processCell(s)}</td>
-        <td>${httpCell(http)}</td>
         <td>${dbCell(s)}</td>
         <td>${redisCell(redis, s)}</td>
         <td class="row-actions">${actionButtons(s)}</td>
@@ -1914,9 +2024,29 @@
           openEditModal(btn.dataset.name);
           return;
         }
+        if (btn.dataset.action === "probe") {
+          probeStand(btn, btn.dataset.name);
+          return;
+        }
         onStandAction(btn.dataset.name, btn.dataset.action);
       });
     });
+  }
+
+  /** Кнопка «Обновить» в строке удалённого стенда: свежая проба мимо редкого опроса. */
+  async function probeStand(btn, name) {
+    btn.disabled = true;
+    btn.classList.add("is-busy");
+    try {
+      const entry = await apiSend("POST", `/api/stand/${encodeURIComponent(name)}/probe`);
+      lastStandsData = lastStandsData.map((item) => (item.name === name ? entry : item));
+      renderStands(lastStandsData);
+      showActionStatus(`Стенд ${name} проверен`, false);
+    } catch (e) {
+      showActionStatus(describeApiError(e), true);
+      btn.disabled = false;
+      btn.classList.remove("is-busy");
+    }
   }
 
   function selectStand(name) {
@@ -2192,6 +2322,18 @@
     // объекте ошибки проставляет только handleResponse, то есть его наличие
     // означает, что сервер ответил и это не сетевой сбой.
     return e instanceof TypeError && e.status === undefined;
+  }
+
+  // Плашка окна «Обновления» — не длиннее двух строк: «что случилось — что нажать».
+  // Длинный (серверный) текст обрезается, полный остаётся подсказкой title.
+  const NOTE_LIMIT = 140;
+
+  function setNote(node, text) {
+    if (!node) return;
+    const full = String(text || "");
+    const long = full.length > NOTE_LIMIT;
+    node.textContent = long ? `${full.slice(0, NOTE_LIMIT - 1).trimEnd()}…` : full;
+    node.title = long ? full : "";
   }
 
   function describeApiError(e) {
@@ -2991,6 +3133,14 @@
         await refreshAgentStatus();
       } catch (e) {
         errorEl.textContent = describeApiError(e);
+        // Не задан токен управления: показать блок параметров с полем «Токен управления»
+        // (он прячется, пока агент не нужен), иначе ошибке не на что сослаться.
+        if (/токен управления/i.test(errorEl.textContent)) {
+          const adv = byId("settings-agent-advanced");
+          if (adv) adv.hidden = false;
+          const input = document.querySelector('#settings-form [name="token_ref"]');
+          if (input) input.focus();
+        }
       }
     });
     document.getElementById("agent-stop-btn").addEventListener("click", async () => {
@@ -3013,6 +3163,12 @@
     running: "работает",
     unresponsive: "процесс жив, порт не отвечает",
   };
+  // «Проверяется» и «проверить не удалось» -- не «токена нет».
+  const REMOTE_TOKEN_TEXT = {
+    absent: "; токен не задан",
+    checking: "; токен проверяется…",
+    unknown: "; проверить токен не удалось",
+  };
   const REMOTE_FIELDS = ["remote_host", "remote_port", "remote_profile", "remote_token_ref"];
   const REMOTE_CHECKS = ["remote_allow_query_token", "remote_autostart"];
   let remoteTokenHint = "";
@@ -3022,8 +3178,10 @@
     if (!el) return;
     let text = REMOTE_STATE_TEXT[data.state] || data.state;
     if (data.state === "running" && data.pid) text += ` (pid ${data.pid}, ${data.host}:${data.port})`;
-    if (!data.token_present) text += "; токен не задан";
+    const tokenState = data.token_state || (data.token_present ? "present" : "absent");
+    text += REMOTE_TOKEN_TEXT[tokenState] || "";
     el.textContent = text;
+    renderRemoteSecretStatus(data.token_ref, tokenState);
     const urlEl = document.getElementById("mcpremote-url");
     if (urlEl) urlEl.textContent = data.url || "";
     const hintEl = document.getElementById("mcpremote-token-hint");
@@ -3033,6 +3191,25 @@
     if (errEl && data.log_tail && data.state !== "running" && data.state !== "stopped") {
       errEl.textContent = `журнал: ${data.log_tail}`;
     }
+    if (errEl && data.last_error) errEl.textContent = data.last_error;
+  }
+
+  // Пометка у поля «Токен доступа» -- из того же ответа, что и строка состояния.
+  function renderRemoteSecretStatus(ref, tokenState) {
+    const el = document.querySelector('[data-ref-status="remote_token_ref"]');
+    const input = document.getElementById("settings-form").elements.namedItem("remote_token_ref");
+    if (!el || !input || !ref || input.value !== ref) return;
+    paintSecretStatus(el, tokenState);
+  }
+
+  function paintSecretStatus(el, state) {
+    const [text, color] = {
+      present: ["секрет задан", "var(--bpmkit-ok)"],
+      absent: ["секрет НЕ задан", "var(--bpmkit-down)"],
+      checking: ["проверяется…", ""],
+    }[state] || ["проверить не удалось", ""];
+    el.textContent = text;
+    el.style.color = color;
   }
 
   // --- автозапуск при входе в Windows (задача Планировщика) ---
@@ -3074,15 +3251,32 @@
     }
   }
 
+  // Состояние удалённого режима видно только в разделе «MCP-сервер» настроек: на остальных
+  // экранах и в свёрнутой вкладке опрос запускал бы BPMkit.exe впустую.
+  function remotePaneVisible() {
+    const pane = document.querySelector('.settings-pane[data-pane="mcp"]');
+    return !document.hidden && currentScene() === "settings" &&
+      !!pane && pane.classList.contains("active");
+  }
+
+  let remoteStatusBusy = false; // ответ прошлого опроса ещё не пришёл
+  let remoteActionBusy = false; // идёт действие кнопки: опрос не перерисовывает его текст
+
   async function refreshRemoteStatus() {
     const el = document.getElementById("mcpremote-status");
-    if (!el) return;
+    if (!el || remoteStatusBusy || remoteActionBusy || !remotePaneVisible()) return;
+    remoteStatusBusy = true;
     try {
-      renderRemoteStatus(await apiGet("/api/remote/status"));
+      const data = await apiGet("/api/remote/status");
+      if (!remoteActionBusy) {
+        renderRemoteStatus(data);
+        await refreshLogonTask();
+      }
     } catch (e) {
       el.textContent = `ошибка: ${describeApiError(e)}`;
+    } finally {
+      remoteStatusBusy = false;
     }
-    refreshLogonTask();
   }
 
   // Сохраняем ТОЛЬКО поля удалённого режима перед запуском: сервер мержит тело поверх
@@ -3103,10 +3297,12 @@
     await apiSend("POST", "/api/settings", payload);
   }
 
-  async function copyText(text) {
+  // Правило кнопок копирования: подпись называет, ЧТО копируется, уведомление после
+  // нажатия говорит, КУДА это вставить (`done`).
+  async function copyText(text, done) {
     try {
       await navigator.clipboard.writeText(text);
-      toast("Скопировано");
+      toast(done || "Скопировано");
     } catch (e) {
       window.prompt("Скопируйте:", text);
     }
@@ -3140,15 +3336,18 @@
     startBtn.addEventListener("click", async () => {
       errorEl.textContent = "";
       startBtn.disabled = true;
+      remoteActionBusy = true;
+      document.getElementById("mcpremote-status").textContent = "проверяю токен и запускаю…";
       try {
         await saveRemoteFields();
         renderRemoteStatus(await apiSend("POST", "/api/remote/start"));
       } catch (e) {
         errorEl.textContent = describeApiError(e);
-        await refreshRemoteStatus();
       } finally {
         startBtn.disabled = false;
+        remoteActionBusy = false;
       }
+      refreshRemoteStatus();
     });
     document.getElementById("mcpremote-stop-btn").addEventListener("click", async () => {
       errorEl.textContent = "";
@@ -3160,10 +3359,16 @@
     });
     document.getElementById("mcpremote-copy-url-btn").addEventListener("click", () => {
       const urlEl = document.getElementById("mcpremote-url");
-      if (urlEl && urlEl.textContent) copyText(urlEl.textContent);
+      if (urlEl && urlEl.textContent) {
+        copyText(urlEl.textContent, "Скопирован адрес подключения. Вставьте его в поле адреса (URL) " +
+          "сервера MCP в настройках ИИ-хоста; токен хост передаёт заголовком Authorization: Bearer <токен>.");
+      }
     });
     document.getElementById("mcpremote-copy-token-hint-btn").addEventListener("click", () => {
-      if (remoteTokenHint) copyText(remoteTokenHint);
+      if (remoteTokenHint) {
+        copyText(remoteTokenHint, "Скопирована команда создания токена. Выполните её в своём " +
+          "терминале (PowerShell или cmd) на этой машине.");
+      }
     });
     const logonBtn = document.getElementById("mcpremote-logon-btn");
     if (logonBtn) {
@@ -3189,9 +3394,10 @@
         errorEl.textContent = "";
         if (tokenMsg) tokenMsg.textContent = "";
         genBtn.disabled = true;
+        remoteActionBusy = true;
         // Первый запуск BPMkit.exe на медленной машине занимает до десятков секунд: пока идёт
         // работа, показываем это, а не молчим (кнопка заблокирована).
-        if (tokenMsg) tokenMsg.textContent = "Создаю токен… на медленной машине это может занять до полутора минут.";
+        if (tokenMsg) tokenMsg.textContent = "Создаю токен… на медленной машине это может занять до трёх минут.";
         try {
           await saveRemoteFields(); // ссылка на токен берётся из формы
           const data = await apiSend("POST", "/api/remote/token/generate", {});
@@ -3204,7 +3410,9 @@
           errorEl.textContent = describeApiError(e);
         } finally {
           genBtn.disabled = false;
+          remoteActionBusy = false;
         }
+        refreshRemoteStatus();
       });
     }
   }
@@ -3408,14 +3616,30 @@
     if (!rolloutPausedFor(status, version)) return true;
     return styledConfirm(
       "Раскатка приостановлена",
-      `Издатель приостановил раскатку версии ${version || "обновления"} — возможно, в ней ` +
-        "найдена проблема. Автоматически она не ставится. Установить всё равно?",
-      "Установить всё равно"
+      "Издатель приостановил эту версию: возможна проблема. Установить?",
+      "Установить всё равно",
+      `Раскатка версии ${version || "обновления"} приостановлена; автоматически она не ставится.`
     );
   }
 
+  /** Что нажать после неудачной автоматики — по тем кнопкам, что сейчас есть в окне. */
+  function autoEventNextStep(status, event) {
+    const rel = releasesBlock(status);
+    if (event && event.kind === "rolled_back" &&
+        (rel.auto_blocked_versions || rel.bad_versions || []).indexOf(event.from) >= 0) {
+      return "для повтора нажмите «Разрешить снова»";
+    }
+    if (event && event.kind === "install_failed") {
+      const view = mcpUpdateView(status);
+      if (pendingInstaller(status) || view.install) return "нажмите «Установить»";
+      if (rel.update_available && rel.requires_installer) return "нажмите «Скачать установщик»";
+      if (view.stage) return `нажмите «${view.stageLabel}»`;
+    }
+    return "нажмите «Проверить обновления»";
+  }
+
   /** Последнее событие автоматики одной строкой (или пусто). */
-  function describeAutoEvent(event, current) {
+  function describeAutoEvent(event, current, next) {
     if (!event || !event.kind) return "";
     const when = event.at ? ` ${describeMoment(event.at)}` : "";
     const from = event.from || "прежней";
@@ -3426,12 +3650,12 @@
       return `Последняя автоматическая установка: версия ${to} (была ${from})${when}; сейчас установлена ${current}`;
     }
     if (event.kind === "applied") return `Автоматически установлена версия ${to} (была ${from})${when}`;
-    if (event.kind === "rolled_back") return `Версия ${from} не запустилась и откачена до ${to}${when}`;
-    if (event.kind === "install_failed") return `Автоматическая установка версии ${to} не удалась${when}`;
+    if (event.kind === "rolled_back") return `Версия ${from} не запустилась и откачена до ${to}${when} — ${next || "нажмите «Проверить обновления»"}`;
+    if (event.kind === "install_failed") return `Автоматическая установка версии ${to} не удалась${when} — ${next || "нажмите «Проверить обновления»"}`;
     if (event.kind === "rollback_failed") return `Версия ${from} не запустилась, откатить её не удалось — переустановите BPMkit`;
     if (event.kind === "install_unverified") return `Автоматическую установку версии ${to} не удалось подтвердить${when} — проверьте установку BPMkit`;
     if (event.kind === "install_deferred") return `Установка версии ${to} отложена${when}: файл MCP-сервера был занят`;
-    if (event.kind === "elevation_required") return `Версия ${to} не установлена${when}: BPMkit стоит для всех пользователей — запустите установщик и согласитесь на запрос прав администратора`;
+    if (event.kind === "elevation_required") return `Версия ${to} не установлена${when}: нужны права администратора — запустите установщик`;
     if (event.kind === "install_started") return `Запущена автоматическая установка версии ${to}${when}`;
     if (event.kind === "install_partial") return `Автоматическая установка версии ${to} не завершилась${when} — поставка смешанная, установка будет повторена`;
     if (event.kind === "manual_rollback") return `Версия ${from} откачена вручную${when} — автоматически не ставится`;
@@ -3491,9 +3715,13 @@
     }
     const eventEl = byId("upd-auto-event");
     if (eventEl) {
-      const text = describeAutoEvent(rel.last_auto_event, rel.current_version);
+      const text = describeAutoEvent(rel.last_auto_event, rel.current_version,
+        autoEventNextStep(status, rel.last_auto_event));
       eventEl.hidden = !text;
       eventEl.textContent = text;
+      eventEl.title = (rel.last_auto_event || {}).kind === "elevation_required"
+        ? "BPMkit установлен для всех пользователей: запустите установщик и согласитесь на запрос прав администратора"
+        : "";
     }
     const reasonEl = byId("upd-auto-reason");
     if (reasonEl) {
@@ -3536,7 +3764,7 @@
       await apiSend("POST", "/api/settings", { companion: { update_mode: mode } });
       toast(UPDATE_MODE_SAVED[mode]);
     } catch (e) {
-      if (errorEl) errorEl.textContent = describeApiError(e);
+      setNote(errorEl, describeApiError(e));
     } finally {
       updateModeSaving = false;
       await refreshCompanionStatus({ quiet: true });
@@ -3611,15 +3839,27 @@
     }
   }
 
+  // нужны ли права самой установке: каталог установки не пишется без них
+  // («для всех», GET /api/hub/elevation) либо тихая установка уже отказала
+  // elevation_required, а названная в отказе версия ещё не стоит. При установке
+  // «для меня» -- нет.
+  function installNeedsAdmin() {
+    if (lastElevationData && lastElevationData.install_needs_admin === true) return true;
+    const rel = releasesBlock(lastCompanionStatus);
+    const event = rel.last_auto_event;
+    if (!event || event.kind !== "elevation_required") return false;
+    return !(event.to && rel.current_version && !isNewerVersion(event.to, rel.current_version));
+  }
+
   // предупреждение в окне «Обновления», что установке могут
   // понадобиться права администратора, и кнопка перезапуска с ними. Показ
   // решает по ПОСЛЕДНЕМУ ответу GET /api/hub/elevation (lastElevationData),
-  // а не по догадке: без прав и с возможностью перезапуска — предупреждаем.
+  // а не по догадке: права нужны установке, их нет и перезапуск возможен.
   function renderUpdatesElevationWarning() {
     const banner = byId("upd-elevation-warning");
     if (!banner) return;
     const data = lastElevationData;
-    banner.hidden = !(data && data.elevated === false && data.can_restart);
+    banner.hidden = !(data && data.elevated === false && data.can_restart && installNeedsAdmin());
   }
 
   /** «обновлено 2 ч назад» / «обновлено 08.09.2026 13:40» — по возрасту метки. */
@@ -3731,9 +3971,10 @@
   const INSTALL_SESSION_WAIT_MS = 30000;
   const INSTALL_PENDING_KEY = "standkit-install-pending";
   const INSTALL_CLOSE_APPS_NOTE =
-    "Закройте Claude Desktop (и другие приложения, где подключён BPMkit) — иначе " +
-    "установщик не сможет заменить MCP-сервер. Диспетчер остановится и поднимется сам, " +
-    "запущенные стенды продолжат работать; эта страница переподключится.";
+    "Закройте Claude Desktop и другие приложения с BPMkit — иначе MCP не заменится.";
+  const INSTALL_CLOSE_APPS_DETAILS =
+    "Диспетчер остановится и поднимется сам, запущенные стенды продолжат работать; " +
+    "эта страница переподключится.";
 
   function installerBlock(status) {
     return (status && status.installer) || {};
@@ -3749,6 +3990,15 @@
     // незачем — только посегментное «больше» (строковое «не равно» держало бы бейдж).
     if (current && !isNewerVersion(staged.version, current)) return null;
     return staged;
+  }
+
+  /** Установщик УЖЕ установленной версии MCP, скачанный ради диспетчера из комплекта
+   * (самообновление не удалось). В строке MCP не показывается: MCP обновлять незачем. */
+  function pendingHubInstaller(status) {
+    const staged = installerBlock(status).staged;
+    const current = releasesBlock(status).current_version || "";
+    return staged && staged.for_hub && staged.version &&
+      compareVersions(staged.version, current) === 0 ? staged : null;
   }
 
   function installerPreviewText(status, staged) {
@@ -3791,31 +4041,37 @@
       preview.hidden = !staged;
       if (staged) preview.textContent = installerPreviewText(status, staged);
     }
-    // длинный абзац описания канала ушёл из разметки (`upd-mcp-desc`
-    // убран) — та же информация (что сделает установщик, что закрыть перед
-    // запуском) теперь идёт в ту же строку деталей, что и статус запуска.
-    let installerNote = "";
-    if (staged) {
-      installerNote = `Установщик ${staged.version} скачан и проверен: он обновит MCP-сервер, диспетчер, ` +
-        "скиллы и документацию. " + INSTALL_CLOSE_APPS_NOTE;
-    }
+    // Плашка — две строки; что именно обновит установщик и что будет дальше — в подсказке.
+    const installerNote = staged
+      ? `Установщик ${staged.version} проверен. Закройте Claude Desktop и нажмите «Установить».`
+      : "";
+    const installerHint = staged
+      ? "Обновит MCP-сервер, диспетчер, скиллы и документацию. " +
+        `${INSTALL_CLOSE_APPS_NOTE} ${INSTALL_CLOSE_APPS_DETAILS}`
+      : "";
 
     const launched = installerBlock(status).launched;
     if (launched && launched.running) {
       setDetail("upd-installer-detail",
         `Установщик ${launched.version || ""} выполняется — диспетчер перезапустится сам.`);
     } else {
-      setDetail("upd-installer-detail", installerNote);
+      setDetail("upd-installer-detail", installerNote, installerHint);
     }
   }
 
-  function showInstallOverlay(text, hint, closable, actionLabel, actionHandler) {
+  function showInstallOverlay(text, hint, closable, actionLabel, actionHandler, details) {
     const overlay = byId("install-overlay");
     if (!overlay) return;
     byId("install-overlay-text").textContent = text;
     const hintEl = byId("install-overlay-hint");
     hintEl.textContent = hint || "";
     hintEl.hidden = !hint;
+    const more = byId("install-overlay-more");
+    if (more) {
+      more.hidden = !details;
+      more.open = false;
+      byId("install-overlay-more-text").textContent = details || "";
+    }
     const footer = byId("install-overlay-footer");
     if (footer) footer.hidden = !(closable || actionHandler);
     const actionBtn = byId("install-overlay-action-btn");
@@ -3876,15 +4132,16 @@
       return;
     }
     toast(`Обновление установлено: диспетчер ${pending.hubFrom || "?"} → ${hubVersion}` +
-      (pending.mcpTo ? `, MCP → ${pending.mcpTo}. Перезапустите Claude Desktop.` : "."));
+      (pending.mcpTo ? `, MCP ${pending.mcpTo}. Если MCP работает в ИИ-хосте, перезапустите его.` : "."));
   }
 
   async function waitForInstallerRestart(launch) {
     const logHint = launch && launch.log ? `Журнал установки: ${launch.log}` : "";
     showInstallOverlay(
-      "Идёт установка обновления. Диспетчер остановится и поднимется заново — страница переподключится сама.",
+      "Идёт установка обновления — страница переподключится сама.",
       INSTALL_CLOSE_APPS_NOTE,
-      false
+      false, "", null,
+      INSTALL_CLOSE_APPS_DETAILS
     );
     const startedAt = Date.now();
     const deadline = startedAt + INSTALL_WAIT_MS;
@@ -3899,9 +4156,10 @@
           if (launched && launched.running === false && Date.now() - startedAt > INSTALL_EXIT_GRACE_MS) {
             showInstallOverlay(
               "Установщик завершился, а диспетчер не перезапускался — обновление, скорее всего, не установлено.",
-              "Частая причина — открытый Claude Desktop (MCP-сервер занят). Закройте его и повторите «Установить обновление». " +
-                (launched.log ? `Журнал установки: ${launched.log}` : logHint),
-              true
+              "Закройте Claude Desktop и повторите «Установить».",
+              true, "", null,
+              "Частая причина — открытый Claude Desktop (MCP-сервер занят). " +
+                (launched.log ? `Журнал установки: ${launched.log}` : logHint)
             );
             return;
           }
@@ -3921,9 +4179,10 @@
         if (!unauthorizedSince) unauthorizedSince = Date.now();
         if (Date.now() - unauthorizedSince > INSTALL_SESSION_WAIT_MS) {
           showInstallOverlay(
-            "Обновление установлено, диспетчер перезапущен — он открылся в новой вкладке браузера.",
-            "Эту вкладку можно закрыть. Если новой вкладки нет — откройте дашборд ярлыком «BPMkit — диспетчер стендов».",
-            true
+            "Обновление установлено — диспетчер открылся в новой вкладке.",
+            "Эту вкладку можно закрыть.",
+            true, "", null,
+            "Если новой вкладки нет — откройте дашборд ярлыком «BPMkit — диспетчер стендов»."
           );
           return;
         }
@@ -3931,8 +4190,9 @@
     }
     showInstallOverlay(
       "Не дождались перезапуска диспетчера после установки.",
-      (logHint ? logHint + ". " : "") + "Откройте дашборд ярлыком «BPMkit — диспетчер стендов» и проверьте версию в «О программе».",
-      true
+      "Откройте диспетчер ярлыком и проверьте версию в «О программе».",
+      true, "", null,
+      `Ярлык «BPMkit — диспетчер стендов». ${logHint}`.trim()
     );
   }
 
@@ -3947,61 +4207,136 @@
   const HUB_SELF_UPDATE_WAIT_MS = 120000; // 2 минуты: копирование exe + запуск
   const HUB_SELF_UPDATE_POLL_MS = 1500;
 
+  const HUB_UPDATE_PENDING_KEY = "standkit-hub-update-pending";
+  const HUB_SHORTCUT_HINT = "ярлыком «BPMkit — диспетчер стендов»";
+
+  function rememberPendingHubUpdate() {
+    try {
+      sessionStorage.setItem(HUB_UPDATE_PENDING_KEY, JSON.stringify({ from: hubVersion || "" }));
+    } catch (e) {
+      // Запрет хранилища — итог после перезагрузки покажет само окно «Обновления».
+    }
+  }
+
+  /** Исход помощника по билету вкладки: {state: "ok"|"failed"|"pending"|"unknown", reason}.
+   * Сессия вкладки после перезапуска недействительна, /api/companion/status ей не
+   * ответит. "unknown" — узнать не удалось: говорить об успехе в этом случае нельзя. */
+  async function readHubUpdateOutcome(launch) {
+    const unknown = { state: "unknown", reason: "" };
+    const ticket = (launch && launch.outcome_ticket) || "";
+    if (!ticket) return unknown;
+    try {
+      const resp = await fetch("/api/hub/self-update-outcome", {
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { "X-Standkit-Update-Ticket": ticket },
+      });
+      if (!resp.ok) return unknown;
+      const data = await resp.json();
+      if (["ok", "failed", "pending"].indexOf(data.state) < 0) return unknown;
+      return { state: data.state, reason: String(data.reason || "") };
+    } catch (e) {
+      return unknown;
+    }
+  }
+
+  /** Отказ самообновления. Скачать установщик может только вкладка с сессией: кнопка
+   * переходит в окно «Обновления», а без сессии — честно говорит, где его открыть. */
+  function showHubUpdateFailed(launch, reason) {
+    const log = launch && launch.log ? ` Журнал: ${launch.log}.` : "";
+    const text = "Обновление диспетчера не удалось.";
+    const details = `Причина: ${reason || "неизвестна"}.${log}`;
+    const openUpdates = async () => {
+      if ((await probeHubByCookie()) === "ok") {
+        rememberPendingHubUpdate();
+        window.location.reload();
+        return;
+      }
+      showInstallOverlay(text, "Вкладка потеряла связь: откройте диспетчер " +
+        `${HUB_SHORTCUT_HINT} → «Обновления».`,
+        true, "Обновить установщиком", openUpdates, details);
+    };
+    showInstallOverlay(text, "Нажмите «Обновить установщиком».", true,
+      "Обновить установщиком", openUpdates, details);
+  }
+
   async function waitForHubRestart(launch) {
+    const logHint = launch && launch.log ? `Журнал: ${launch.log}` : "";
     showInstallOverlay(
-      "Диспетчер обновляется: сейчас он завершится и перезапустится новой версией — страница переподключится сама.",
-      launch && launch.log ? `Журнал: ${launch.log}` : "",
-      false
+      "Диспетчер обновляется — страница переподключится сама.",
+      "",
+      false, "", null,
+      logHint
     );
+    rememberPendingHubUpdate();
     const deadline = Date.now() + HUB_SELF_UPDATE_WAIT_MS;
     let unauthorizedSince = 0;
+    let outcome = { state: "unknown", reason: "" };
     while (Date.now() < deadline) {
       await sleep(HUB_SELF_UPDATE_POLL_MS);
       const probe = await probeHubByCookie();
       if (probe === "ok") {
+        // Чем кончилось обновление, скажет reportHubUpdateOutcome после перезагрузки.
         window.location.reload();
         return;
       }
-      if (probe === "unauthorized") {
-        if (!unauthorizedSince) unauthorizedSince = Date.now();
-        if (Date.now() - unauthorizedSince > INSTALL_SESSION_WAIT_MS) {
-          showInstallOverlay(
-            "Диспетчер обновлён и перезапущен — он открылся в новой вкладке браузера.",
-            "Эту вкладку можно закрыть.", true);
-          return;
-        }
-      }
+      if (probe !== "unauthorized") continue;
+      if (!unauthorizedSince) unauthorizedSince = Date.now();
+      if (Date.now() - unauthorizedSince <= INSTALL_SESSION_WAIT_MS) continue;
+      // 401 значит лишь «диспетчер перезапущен», а не «обновлён»: после отказа
+      // помощник поднимает прежнюю версию, и отвечает уже она.
+      outcome = await readHubUpdateOutcome(launch);
+      if (outcome.state !== "pending") break;
     }
-    const selfUpdateReason = await readHubSelfUpdateReason();
+    if (outcome.state !== "ok" && outcome.state !== "failed") {
+      outcome = await readHubUpdateOutcome(launch);
+    }
+    if (outcome.state === "ok") {
+      showInstallOverlay(
+        "Диспетчер обновлён и перезапущен — он открылся в новой вкладке.",
+        "Эту вкладку можно закрыть.",
+        true, "", null,
+        `Если новой вкладки нет — откройте диспетчер ${HUB_SHORTCUT_HINT}.`);
+      return;
+    }
+    if (outcome.state === "failed") {
+      showHubUpdateFailed(launch, outcome.reason);
+      return;
+    }
     showInstallOverlay(
-      selfUpdateReason ? "Обновление диспетчера не удалось." : "Не дождались перезапуска диспетчера после самообновления.",
-      (selfUpdateReason ? selfUpdateReason + ". " : "") +
-        (launch && launch.log ? `Журнал: ${launch.log}. ` : "") +
-        "Откройте дашборд ярлыком «BPMkit — диспетчер стендов» и проверьте версию в «О программе».",
+      unauthorizedSince
+        ? "Диспетчер перезапущен, но узнать, установилась ли новая версия, не удалось."
+        : "Не дождались перезапуска диспетчера — обновился ли он, неизвестно.",
+      "Нажмите «Проверить». Не запускается — запустите установщик BPMkit.",
       true,
       "Проверить",
-      () => { window.location.reload(); }
+      () => { window.location.reload(); },
+      `Откройте диспетчер ${HUB_SHORTCUT_HINT}: версия и причина отказа, если она есть, — в окне ` +
+        `«Обновления». ${logHint}`.trim()
     );
   }
 
-  // честно прочитать, ЧЕМ кончилось самообновление (исход помощника
-  // пишется в `self_update_outcome` и отдаётся через /api/companion/status).
-  // Пусто — хаб ещё не отвечает либо исхода нет; тогда причину покажет
-  // renderHubRow после перезагрузки страницы.
-  async function readHubSelfUpdateReason() {
+  /** После перезагрузки страницы — чем кончилось самообновление, начатое этой вкладкой.
+   * Отказ открывает окно «Обновления»: там причина, журнал и «Обновить установщиком». */
+  async function reportHubUpdateOutcome() {
+    let pending = null;
     try {
-      const st = await apiGet("/api/companion/status");
-      const hub = hubBlock(st);
-      const outcome = (hub && hub.self_update_outcome) || null;
-      if (outcome && outcome.rc !== 0) {
-        return (outcome.reason || "неизвестная причина") +
-          ((hub.self_update_launched && hub.self_update_launched.log)
-            ? ` Журнал: ${hub.self_update_launched.log}` : "");
-      }
+      pending = JSON.parse(sessionStorage.getItem(HUB_UPDATE_PENDING_KEY) || "null");
+      sessionStorage.removeItem(HUB_UPDATE_PENDING_KEY);
     } catch (e) {
-      /* хаб ещё не отвечает — не ошибка этого ожидания */
+      pending = null;
     }
-    return "";
+    if (!pending || !hubVersion) return;
+    if (pending.from && isNewerVersion(hubVersion, pending.from)) {
+      toast(`Диспетчер обновлён: ${pending.from} → ${hubVersion}`);
+      return;
+    }
+    await refreshCompanionStatus({ quiet: true });
+    const outcome = (hubBlock(lastCompanionStatus) || {}).self_update_outcome;
+    toast(outcome && outcome.rc !== 0
+      ? "Обновление диспетчера не удалось — причина в окне «Обновления»"
+      : `Диспетчер перезапущен, но его версия прежняя (${hubVersion})`);
+    openUpdatesDialog();
   }
 
   async function applyHubFlow(btn) {
@@ -4010,8 +4345,9 @@
     errorEl.textContent = "";
     const confirmed = await styledConfirm(
       "Обновить диспетчер",
-      "Диспетчер завершится и перезапустится новой версией; запущенные стенды продолжат работать. Продолжить?",
-      "Обновить"
+      "Диспетчер перезапустится, стенды продолжат работать. Обновить?",
+      "Обновить",
+      "Диспетчер завершится и перезапустится новой версией; запущенные стенды продолжат работать."
     );
     if (!confirmed) return;
     companionBusy = true;
@@ -4027,11 +4363,12 @@
       // Явный оверлей с кнопкой «Проверить» вместо молчаливой ошибки.
       closeUpdatesDialog();
       showInstallOverlay(
-        "Не удалось получить подтверждение от диспетчера — возможно, он уже перезапускается.",
-        describeApiError(e) + ". Проверьте, открылся ли диспетчер заново, и обновите страницу.",
+        "Диспетчер не подтвердил обновление — возможно, он уже перезапускается.",
+        "Нажмите «Проверить».",
         true,
         "Проверить",
-        () => { window.location.reload(); }
+        () => { window.location.reload(); },
+        `${describeApiError(e)}. Проверьте, открылся ли диспетчер заново, и обновите страницу.`
       );
       return;
     } finally {
@@ -4045,10 +4382,26 @@
     await refreshCompanionStatus({ quiet: true });
   }
 
+  /** «Обновить установщиком» после неудачного самообновления: скачать (если ещё нет) и
+   * сразу предложить установку — одной кнопкой, в любом виде окна. */
+  async function repairHubByInstaller(btn) {
+    const ready = () => pendingInstaller(lastCompanionStatus) || pendingHubInstaller(lastCompanionStatus);
+    if (!ready()) await runCompanionAction("stage_installer", btn);
+    if (ready()) {
+      await installUpdateFlow(btn);
+      return;
+    }
+    const errorEl = byId("updates-error");
+    if (errorEl && !errorEl.textContent) {
+      errorEl.textContent = "Установщика с более новым диспетчером в канале обновлений нет. " +
+        "Скачайте новую поставку у издателя BPMkit и запустите установку.";
+    }
+  }
+
   async function installUpdateFlow(btn) {
     if (companionBusy) return;
     const status = lastCompanionStatus;
-    const staged = pendingInstaller(status);
+    const staged = pendingInstaller(status) || pendingHubInstaller(status);
     const errorEl = byId("updates-error");
     errorEl.textContent = "";
     if (!staged) {
@@ -4059,8 +4412,9 @@
     if (!(await confirmPausedInstall(status, staged.version))) return;
     const confirmed = await styledConfirm(
       "Установить обновление",
-      `${installerPreviewText(status, staged)} ${INSTALL_CLOSE_APPS_NOTE}`,
-      "Установить"
+      INSTALL_CLOSE_APPS_NOTE,
+      "Установить",
+      `${installerPreviewText(status, staged)} ${INSTALL_CLOSE_APPS_DETAILS}`
     );
     if (!confirmed) return;
     companionBusy = true;
@@ -4073,7 +4427,7 @@
       launched = (data && data.result) || {};
       rememberPendingInstall(status, staged);
     } catch (e) {
-      errorEl.textContent = describeApiError(e);
+      setNote(errorEl, describeApiError(e));
     } finally {
       companionBusy = false;
       clearButtonBusy(btn);
@@ -4234,10 +4588,11 @@
     });
   }
 
-  function setDetail(id, text) {
+  function setDetail(id, text, title) {
     const node = byId(id);
     if (!node) return;
     node.textContent = text || "";
+    node.title = (text && title) || "";
     node.hidden = !text;
   }
 
@@ -4255,6 +4610,8 @@
   // сервером и остановленный цикл канала.
   let patternsIndexDetail = "";
   let patternsCycleDetail = "";
+  let patternsIndexHint = "";
+  let patternsCycleHint = "";
 
   /** Более свежий из двух снимков счётчика (по `checked_at`, ISO-метки UTC одного вида). */
   function newerPatternsStats(a, b) {
@@ -4267,7 +4624,7 @@
   function patternsIndexReason(index) {
     const ix = index || {};
     if (ix.status === "stale") {
-      return `Индекс паттернов устарел: ${String(ix.detail || "не совпадает с сервером")}`;
+      return "Индекс паттернов устарел — нажмите «Проверить обновления».";
     }
     if (ix.status === "not_published") {
       return "Индекс паттернов на сервере ещё не опубликован издателем";
@@ -4283,7 +4640,10 @@
     if (!metaEl) return;
     const s = server || {};
     const ix = s.index || {};
-    metaEl.textContent = s.line || "Паттерны: проверяем сервер…";
+    const line = s.line || "Паттерны: проверяем сервер…";
+    // в узкой колонке строки — две строки; полная фраза подсказкой.
+    metaEl.textContent = line.replace(/, доступ по лицензии$/, "");
+    metaEl.title = line;
     if (ix.status === "ok") {
       setChip("upd-patterns-chip", "ok", "актуален", "");
     } else if (s.refreshing) {
@@ -4300,12 +4660,15 @@
       setChip("upd-patterns-chip", null, "", "");
     }
     patternsIndexDetail = patternsIndexReason(ix);
+    patternsIndexHint = ix.status === "stale" ? String(ix.detail || "не совпадает с сервером") : "";
     renderPatternsDetail();
   }
 
   function renderPatternsDetail() {
+    // Видна одна причина (плашка — две строки), остальное — в подсказке.
     const parts = [patternsIndexDetail, patternsCycleDetail].filter(Boolean);
-    setDetail("upd-patterns-detail", parts.join(" · "));
+    const hints = [patternsIndexHint, parts[1], patternsCycleHint].filter(Boolean);
+    setDetail("upd-patterns-detail", parts[0] || "", hints.join(" · "));
   }
 
   function renderPatternsRow(status) {
@@ -4317,7 +4680,8 @@
     const reason = !failed ? "" : (cycle.halted
       ? (cycle.halt_reason || "повторы остановлены до вмешательства")
       : (String(block.detail || "") || "ошибка обновления индекса"));
-    patternsCycleDetail = reason ? `Индекс разделов не обновлён: ${reason}` : "";
+    patternsCycleDetail = reason ? "Индекс разделов не обновлён — нажмите «Проверить обновления»." : "";
+    patternsCycleHint = reason;
     renderPatternsServer(newerPatternsStats(patternsStatsLive, block.server || null));
   }
 
@@ -4374,6 +4738,7 @@
       stageLabel: "Скачать",
       stageState: "",
       detail: "",
+      hint: "",
       rollback: !!rel.rollback_available && !hasNew,
     };
     if (!view.stage) return view;
@@ -4386,16 +4751,336 @@
       view.stageState = "error";
       view.stageLabel = "Повторить";
       const reason = String(rel.detail || "").trim() || "причина не сообщена";
-      view.detail = `Версия ${latest} не скачана: ${reason}` + (progress ? ` (${progress})` : "");
+      view.detail = `Версия ${latest} не скачана — нажмите «Повторить».`;
+      view.hint = reason + (progress ? ` (${progress})` : "");
     } else if (done > 0) {
       view.stageState = "partial";
       view.stageLabel = "Докачать";
-      view.detail = `Версия ${latest}: ${progress}.`;
+      view.detail = `Версия ${latest}: скачано ${formatMegabytes(done)}` +
+        `${total > done ? ` из ${formatMegabytes(total)}` : ""} — нажмите «Докачать».`;
+      view.hint = "Докачка продолжится с места остановки.";
     } else {
       view.stageState = "pending";
-      view.detail = `Версия ${latest} ещё не скачана — нажмите «Скачать»; установка станет доступна после проверки файла.`;
+      view.detail = `Версия ${latest} ещё не скачана — нажмите «Скачать».`;
+      view.hint = "Установка станет доступна после проверки файла.";
     }
     return view;
+  }
+
+  // --- где работает MCP: чип шапки, строка окна «Обновления», раздел «MCP-сервер» ---
+
+  function pluralRu(n, one, few, many) {
+    const d = n % 10;
+    const h = n % 100;
+    if (d === 1 && h !== 11) return one;
+    if (d >= 2 && d <= 4 && (h < 12 || h > 14)) return few;
+    return many;
+  }
+
+  /** «в 1 хосте», «в 3 хостах». */
+  function inHosts(n) {
+    return n % 10 === 1 && n % 100 !== 11 ? `в ${n} хосте` : `в ${n} хостах`;
+  }
+
+  /** Состояние MCP из блока releases статуса канала (поле mcp_runtime). */
+  function mcpRuntimeView(rel) {
+    const rt = rel && rel.mcp_runtime;
+    if (!rt) return { state: null, line: "", staleText: "" };
+    const hosts = (rt.hosts || []).join(", ");
+    const installed = rel.current_version || "";
+    if (rt.state === "not_running") {
+      return {
+        state: "not_running",
+        line: "Не запущен: MCP запустится, когда вы откроете ИИ-хост с BPMkit, перезапуск не нужен.",
+        staleText: "",
+      };
+    }
+    if (rt.state === "stale") {
+      const staleText = (rt.stale || [])
+        .map((item) => `в ${item.host} работает ${item.version}`)
+        .join(", ");
+      return {
+        state: "stale",
+        line: `Работает старая: ${staleText}` + (installed ? `, установлена ${installed}.` : "."),
+        staleText,
+      };
+    }
+    const version = rt.running_version || installed;
+    return {
+      state: "running",
+      line: `Актуально: работает ${version} ${hosts ? "в " + hosts : inHosts(rt.count || 0)}.`,
+      staleText: "",
+    };
+  }
+
+  /** Сводка для чипа: из статуса канала, иначе из раздела «MCP-сервер» (свободная редакция). */
+  function mcpChipModel() {
+    const rel = releasesBlock(lastCompanionStatus);
+    const lic = lastLicense || {};
+    const installed = String(rel.current_version || lic.mcp_version || "").trim();
+    let rt = rel.mcp_runtime || null;
+    if (!rt && lastMcpOverview && lastMcpOverview.processes_known) {
+      const procs = lastMcpOverview.processes || [];
+      rt = {
+        state: procs.length ? "running" : "not_running",
+        count: procs.length,
+        running_version: procs.length ? procs[0].version : null,
+        stale: [],
+      };
+    }
+    if (!rt) return null;
+    return { rt, installed };
+  }
+
+  function renderMcpChip() {
+    const chip = byId("mcp-chip");
+    if (!chip) return;
+    const model = mcpChipModel();
+    if (!model) {
+      chip.hidden = true;
+      return;
+    }
+    const { rt, installed } = model;
+    let text;
+    let cls;
+    let title;
+    if (rt.state === "stale") {
+      const first = (rt.stale || [])[0] || {};
+      text = `MCP ${first.version || rt.running_version || ""} · работает старая`;
+      cls = "is-stale";
+      title = `Работает старая версия MCP (${(rt.stale || []).map((x) => `${x.host}: ${x.version}`).join(", ")})` +
+        (installed ? `, установлена ${installed}` : "") + ". Нажмите, чтобы открыть раздел «MCP-сервер».";
+    } else if (rt.state === "running") {
+      text = `MCP ${rt.running_version || installed} · работает ${inHosts(rt.count || 0)}`;
+      cls = "is-running";
+      title = `MCP работает: ${(rt.hosts || []).join(", ") || inHosts(rt.count || 0)}. Нажмите, чтобы открыть раздел «MCP-сервер».`;
+    } else {
+      text = `MCP ${installed} · не запущен`.replace("MCP  ·", "MCP ·");
+      cls = "is-not-running";
+      title = "MCP не запущен: он запустится, когда вы откроете ИИ-хост с BPMkit. Перезапуск не нужен.";
+    }
+    chip.hidden = false;
+    chip.className = `mcp-chip ${cls}`;
+    chip.title = title;
+    byId("mcp-chip-text").textContent = text;
+  }
+
+  let lastMcpOverview = null;
+  let mcpOverviewBusy = false;
+  let mcpShowAllHosts = false;
+
+  async function refreshMcpOverview(force) {
+    if (mcpOverviewBusy) return;
+    mcpOverviewBusy = true;
+    const err = byId("mcp-hosts-error");
+    try {
+      const data = await apiGet(`/api/mcp/overview${force ? "?force=1" : ""}`);
+      lastMcpOverview = data;
+      if (err) err.textContent = (data.hosts && !data.hosts.ok && data.hosts.error) || "";
+    } catch (e) {
+      if (err) err.textContent = describeApiError(e);
+    } finally {
+      mcpOverviewBusy = false;
+    }
+    renderMcpPane();
+    renderMcpChip();
+  }
+
+  function setMcpCard(id, value, cls, sub) {
+    const el = byId(id);
+    if (el) {
+      el.textContent = value;
+      el.className = "mcp-card-v" + (cls ? ` ${cls}` : "");
+    }
+    const subEl = byId(`${id}-sub`);
+    if (subEl) subEl.textContent = sub || "";
+  }
+
+  function renderMcpPane() {
+    const rel = releasesBlock(lastCompanionStatus);
+    const lic = lastLicense || {};
+    const installed = String(rel.current_version || lic.mcp_version || "").trim();
+    setMcpCard("mcp-installed", installed || "неизвестна", installed ? "" : "is-muted",
+      installed ? "" : "укажите CLI BPMkit в разделе «Основные»");
+
+    const ov = lastMcpOverview || {};
+    const rt = rel.mcp_runtime || null;
+    const procs = rt ? rt.processes || [] : ov.processes || [];
+    const known = rt ? true : !!ov.processes_known;
+    if (!known) {
+      setMcpCard("mcp-running", "нет данных", "is-muted", "процессы MCP видны с каналом обновлений");
+    } else if (!procs.length) {
+      setMcpCard("mcp-running", "не запущен", "is-muted",
+        "запустится, когда вы откроете ИИ-хост с BPMkit");
+    } else {
+      const earliest = procs.map((p) => p.started_at).filter(Boolean).sort()[0];
+      const stale = rt && rt.state === "stale";
+      setMcpCard("mcp-running", (rt && rt.running_version) || procs[0].version,
+        stale ? "is-warn" : "is-ok",
+        `${procs.length} ${pluralRu(procs.length, "процесс", "процесса", "процессов")}` +
+          (earliest ? `, с ${new Date(earliest).toLocaleString("ru-RU")}` : ""));
+    }
+    const licLabel = lic.status ? (LICENSE_STATE_LABELS[lic.status] || [lic.status])[0] : "";
+    const licOk = LICENSE_CHANNEL_STATUSES.indexOf(lic.status) >= 0;
+    setMcpCard("mcp-license", licLabel || "нет лицензии", licOk ? "is-ok" : "is-muted",
+      [lic.tier_label || lic.tier, lic.licensee].filter(Boolean).join(", "));
+
+    const note = byId("mcp-state-note");
+    const view = mcpRuntimeView(rel);
+    if (note) {
+      note.hidden = !view.line;
+      note.textContent = view.line;
+      note.className = "mcp-state-note" + (view.state === "stale" ? " is-stale" : "");
+    }
+    renderMcpHosts(procs, installed);
+  }
+
+  function hostNowCell(procs, installed) {
+    if (!procs.length) return '<span class="mcp-no">не запущен</span>';
+    return procs.map((p) => {
+      const stale = installed && compareVersions(installed, p.version) > 0;
+      const cls = stale ? "mcp-now-stale" : "mcp-now-run";
+      const tip = `pid ${p.pid}` + (p.started_at ? `, с ${new Date(p.started_at).toLocaleString("ru-RU")}` : "");
+      return `<span class="${cls}" title="${escapeAttr(tip)}">работает ${escapeHtml(p.version)}${stale ? " (старая)" : ""}</span>`;
+    }).join("<br>");
+  }
+
+  function hostConnectedCell(row) {
+    if (row.registered === true) {
+      if (row.transport === "remote") {
+        let port = "";
+        try {
+          port = new URL(row.url).port;
+        } catch (e) {
+          port = "";
+        }
+        return `<span class="mcp-yes" title="${escapeAttr(row.url || "")}">да, по сети${port ? " :" + escapeHtml(port) : ""}</span>`;
+      }
+      return '<span class="mcp-yes">да, stdio</span>';
+    }
+    if (row.registered === false) return '<span class="mcp-no">нет</span>';
+    const why = row.ui_only ? "настройка в приложении" : "конфиг не найден";
+    return `<span class="mcp-no" title="${escapeAttr(row.note || "")}">неизвестно<span class="mcp-host-hint">${escapeHtml(why)}</span></span>`;
+  }
+
+  /** Короткое имя хоста и куда вставлять его блок: формат конфига по id хоста мастера. */
+  function hostBlockTarget(h) {
+    const short = String(h.label || h.id || "хост").split(/ \/ | \(/)[0].trim();
+    const path = h.config || "";
+    const file = path ? path : "файл конфига хоста (путь на этой машине не найден)";
+    if (h.id === "codex") {
+      return { short, what: "таблица [mcp_servers.BPMkit] (TOML)",
+        where: `${file}, отдельной таблицей [mcp_servers.BPMkit] в конец файла` };
+    }
+    if (h.id === "dsh") {
+      return { short, what: "элемент insert патча профиля (YAML)",
+        where: `${file}, в список элементов патча профиля` };
+    }
+    if (h.id === "vscode") {
+      return { short, what: "запись BPMkit для раздела servers (JSON)",
+        where: "файл, который открывает команда VS Code «MCP: Open User Configuration», в раздел servers" };
+    }
+    return { short, what: "запись BPMkit для раздела mcpServers (JSON)",
+      where: `${file}, в раздел mcpServers` };
+  }
+
+  function renderMcpHosts(procs, installed) {
+    const tbody = byId("mcp-hosts-tbody");
+    if (!tbody) return;
+    const hosts = ((lastMcpOverview || {}).hosts || {}).clients || [];
+    const byHost = {};
+    const unmatched = [];
+    procs.forEach((p) => {
+      if (p.host_id) (byHost[p.host_id] = byHost[p.host_id] || []).push(p);
+      else unmatched.push(p);
+    });
+    const rows = hosts.filter((h) =>
+      mcpShowAllHosts || h.found || h.registered === true || byHost[h.id]);
+    let html = rows.map((h) => {
+      const target = hostBlockTarget(h);
+      const tip = `Блок BPMkit для ${target.short}: ${target.what}, с путём к BPMkit.exe. ` +
+        `Куда вставить: ${target.where}` +
+        (h.registered === true
+          ? `. ${target.short} уже подключён: блок нужен для переноса на другую машину или восстановления записи.`
+          : ".");
+      const copy = h.snippet_stdio
+        ? `<button type="button" class="secondary small" data-mcp-copy="${escapeAttr(h.id)}" title="${escapeAttr(tip)}">Блок для ${escapeHtml(target.short)}</button>`
+        : "";
+      return `<tr><td>${escapeHtml(h.label)}${h.found ? "" : '<span class="mcp-host-hint">не найден на машине</span>'}</td>` +
+        `<td>${hostConnectedCell(h)}</td><td>${hostNowCell(byHost[h.id] || [], installed)}</td>` +
+        `<td class="mcp-host-copy">${copy}</td></tr>`;
+    }).join("");
+    unmatched.forEach((p) => {
+      html += `<tr><td>${escapeHtml(p.host_label || "неизвестный хост")}</td><td><span class="mcp-no">неизвестно</span></td>` +
+        `<td>${hostNowCell([p], installed)}</td><td></td></tr>`;
+    });
+    const hidden = hosts.length - rows.length;
+    if (hidden > 0) {
+      html += `<tr><td colspan="4"><button type="button" class="link-btn" id="mcp-hosts-all-btn">Показать все хосты (ещё ${hidden})</button></td></tr>`;
+    }
+    if (!html) {
+      html = `<tr><td colspan="4" class="muted">${lastMcpOverview ? "Хосты не найдены." : "Загрузка…"}</td></tr>`;
+    }
+    tbody.innerHTML = html;
+    const all = byId("mcp-hosts-all-btn");
+    if (all) all.addEventListener("click", () => { mcpShowAllHosts = true; renderMcpPane(); });
+    tbody.querySelectorAll("button[data-mcp-copy]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const host = hosts.find((h) => h.id === btn.dataset.mcpCopy);
+        if (!host) return;
+        const target = hostBlockTarget(host);
+        copyText(host.snippet_stdio, `Скопировано: блок BPMkit для ${target.short}. ` +
+          `Вставьте в ${target.where}, и перезапустите ${target.short}.`);
+      });
+    });
+  }
+
+  function setupMcpPane() {
+    const refresh = byId("mcp-hosts-refresh-btn");
+    if (refresh) refresh.addEventListener("click", () => refreshMcpOverview(true));
+    const restart = byId("mcp-restart-btn");
+    if (restart) restart.addEventListener("click", async () => {
+      const msg = byId("mcp-action-msg");
+      setButtonBusy(restart, "Перезапуск");
+      try {
+        const data = await apiSend("POST", "/api/mcp/restart");
+        if (msg) msg.textContent = data.message || "";
+      } catch (e) {
+        if (msg) msg.textContent = (e.data && e.data.message) || describeApiError(e);
+      } finally {
+        clearButtonBusy(restart);
+      }
+      await refreshMcpOverview(false);
+      refreshCompanionStatus({ quiet: true });
+    });
+    // Один фрагмент для подключения по сети (родной http: Claude Code, Cursor, VS Code и
+    // другие хосты, умеющие URL); токен -- заглушкой, его копирует отдельная кнопка.
+    const netSnippet = byId("mcp-copy-net-snippet-btn");
+    if (netSnippet) netSnippet.addEventListener("click", () => {
+      const url = ((lastMcpOverview || {}).remote || {}).url ||
+        (byId("mcpremote-url") || {}).textContent || "";
+      copyText(JSON.stringify({ mcpServers: { BPMkit: {
+        type: "http", url: url.trim(), headers: { Authorization: "Bearer <токен>" } } } }, null, 2),
+        "Скопирован блок BPMkit для подключения по сети (запись для раздела mcpServers). Токен в " +
+        "блоке заменён на <токен>: вставьте блок в раздел mcpServers конфига ИИ-хоста и замените " +
+        "<токен> значением кнопки «Скопировать токен».");
+    });
+    const netToken = byId("mcp-copy-net-token-btn");
+    if (netToken) netToken.addEventListener("click", () => copyNetToken());
+    const token = byId("mcp-copy-token-btn");
+    if (token) token.addEventListener("click", () => copyNetToken());
+  }
+
+  async function copyNetToken() {
+    const msg = byId("mcp-action-msg");
+    try {
+      const data = await apiSend("POST", "/api/remote/token/reveal");
+      await copyText(data.token || "", "Скопирован токен подключения по сети. Вставьте его вместо " +
+        "<токен> в блоке BPMkit конфига ИИ-хоста. Не пересылайте токен в открытых каналах.");
+    } catch (e) {
+      if (msg) msg.textContent = describeApiError(e);
+      toast(describeApiError(e));
+    }
   }
 
   function renderMcpRow(status) {
@@ -4431,7 +5116,7 @@
     } else if (staged) {
       setChip("upd-mcp-chip", "new", `доступна ${staged}`, "");
     } else if (view.stageState === "error") {
-      setChip("upd-mcp-chip", "err", "не скачана", view.detail);
+      setChip("upd-mcp-chip", "err", "не скачана", view.hint || view.detail);
     } else if (hasNew) {
       setChip("upd-mcp-chip", "new", `доступна ${latest}`, "");
     } else if (rel.status === "error") {
@@ -4442,9 +5127,10 @@
       setChip("upd-mcp-chip", null, "", "");
     }
 
-    setDetail("upd-mcp-detail", view.stage
-      ? view.detail
-      : (rel.status === "error" ? String(rel.detail || "") : ""));
+    const checkFailed = "Проверка не удалась — нажмите «Проверить обновления».";
+    setDetail("upd-mcp-detail",
+      view.stage ? view.detail : (rel.status === "error" && rel.detail ? checkFailed : ""),
+      view.stage ? view.hint : String(rel.detail || ""));
 
     // Вторая строка — «▸ Что нового в X · после установки перезапустите Claude
     // Desktop» — только при доступной версии (макет владельца): длинные абзацы
@@ -4478,23 +5164,33 @@
     // обновления (откат рядом с новой версией только путал).
     byId("upd-rollback-btn").hidden = !view.rollback;
 
+    // Где работает MCP: живые процессы по маркерам (mcp_runtime). Плашка «перезапустите»
+    // -- только при живом процессе старой версии; MCP не запущен -- перезапуск не нужен.
+    const view2 = mcpRuntimeView(rel);
+    const runtimeEl = byId("upd-mcp-runtime");
+    if (runtimeEl) {
+      // старая версия -- плашка ниже говорит то же самое, строку не дублируем.
+      runtimeEl.hidden = !view2.line || view2.state === "stale";
+      // колонка строки узкая: длинное — коротко, полная фраза в подсказке.
+      const shortLine = view2.state === "not_running"
+        ? "Не запущен: запустится вместе с ИИ-хостом, перезапуск не нужен."
+        : `${view2.line.split(" в ")[0]}.`;
+      runtimeEl.textContent = view2.line.length > 70 ? shortLine : view2.line;
+      runtimeEl.title = view2.line.length > 70 ? view2.line : "";
+    }
+    if (view2.state === "stale" && !hasNew && rel.status !== "error") {
+      setChip("upd-mcp-chip", null, "работает старая", view2.staleText);
+    }
     const note = byId("upd-restart-note");
     note.hidden = !rel.restart_required;
     if (rel.restart_required) {
-      // если известна версия РЕАЛЬНО работающего процесса (маркер
-      // `mcp_runtime.json`) и она отличается от установленной — прямо это и написать,
-      // а не универсальную фразу «новая версия». Версия процесса неизвестна (сервер
-      // ни разу не объявился после апгрейда до маркера) — прежний текст.
-      const runningVersion = rel.running_version || "";
-      const installedVersion = rel.current_version || "";
-      byId("upd-restart-detail").textContent =
-        runningVersion && installedVersion && runningVersion !== installedVersion
-          ? `: сейчас работает версия ${runningVersion}, а установлена ${installedVersion} — ` +
-            `перезагрузка плагина MCP-сервер заново не поднимает.`
-          : installedVersion
-            ? `, чтобы начала работать версия ${installedVersion}: перезагрузка плагина MCP-сервер заново не поднимает.`
-            : ", чтобы начала работать новая версия: перезагрузка плагина MCP-сервер заново не поднимает.";
+      byId("upd-restart-title").textContent = "MCP устарел";
+      const restartDetail = byId("upd-restart-detail");
+      restartDetail.textContent = ": перезапустите ИИ-хост.";
+      restartDetail.title = (view2.state === "stale" ? `${view2.staleText}. ` : "") +
+        "Перезапустите хост, где работает MCP, или нажмите «Перезапустить MCP» на странице «MCP-сервер».";
     }
+    renderMcpChip();
 
     renderInstallerRow(status);
     renderWhatsNew(status);
@@ -4741,10 +5437,19 @@
    * канала на диске): после установки установщиком или ручного перезапуска новой
    * версией оверлей висел вечно (клиент 08.12.2026, 0.12.38 «последняя»). */
   function hubSelfUpdateWaiting(hub, current, failed) {
+    return hubSelfUpdatePhase(hub, current, failed) === "waiting";
+  }
+
+  /** "" (обновления нет или оно состоялось) | "waiting" | "lost". Помощник мог упасть,
+   * не записав исхода, — тогда ждать его бессрочно нельзя: через 5 минут (ожидание
+   * выхода — 60 с, подмена — секунды) исход считается неизвестным. */
+  function hubSelfUpdatePhase(hub, current, failed) {
+    const LIMIT_MS = 300000;
     const launched = (hub && hub.self_update_launched) || null;
-    if (failed || !launched || !launched.pid) return false;
-    if (launched.version && current && !isNewerVersion(launched.version, current)) return false;
-    return true;
+    if (failed || !launched || !launched.pid) return "";
+    if (launched.version && current && !isNewerVersion(launched.version, current)) return "";
+    const age = Date.now() - new Date(launched.launched_at || "").getTime();
+    return age >= -LIMIT_MS && age <= LIMIT_MS ? "waiting" : "lost";
   }
 
   function renderHubRow(status) {
@@ -4829,25 +5534,42 @@
     // исход помощника самообновления. Ненулевой rc — самообновление
     // не удалось: «Диспетчер обновляется…» не должен висеть вечно, вместо
     // него — честная причина с путём к журналу и кнопкой «Обновить установщиком».
+    // Блок стоит ВНЕ строк редакций: сразу после перезапуска сводки лицензии ещё
+    // нет, окно показывает свободный вид, и внутри платных строк отказ не виден.
     const outcome = (hub && hub.self_update_outcome) || null;
     const selfUpdateFailed = !!(outcome && outcome.rc !== 0);
+    const selfUpdateLost = hubSelfUpdatePhase(hub, current, selfUpdateFailed) === "lost";
     const waitNote = byId("upd-hub-wait-note");
     if (waitNote) {
       waitNote.hidden = !hubSelfUpdateWaiting(hub, current, selfUpdateFailed);
     }
     const failNote = byId("upd-hub-selfupdate-fail");
     if (failNote) {
-      failNote.hidden = !selfUpdateFailed;
+      failNote.hidden = !(selfUpdateFailed || selfUpdateLost);
+      const failTitle = byId("upd-hub-selfupdate-fail-title");
+      if (failTitle) {
+        failTitle.textContent = selfUpdateLost
+          ? "Чем кончилось обновление диспетчера, неизвестно."
+          : "Обновление диспетчера не удалось.";
+      }
       const failText = byId("upd-hub-selfupdate-fail-text");
       if (failText) {
-        failText.textContent = selfUpdateFailed
-          ? `${outcome.reason || "неизвестная причина"}. Журнал: ${(hub.self_update_launched && hub.self_update_launched.log) || "—"}`
-          : "";
+        failText.textContent = selfUpdateLost
+          ? `Работает прежняя ${current}. Нажмите «Обновить установщиком».`
+          : "Нажмите «Обновить установщиком».";
+      }
+      const failMore = byId("upd-hub-selfupdate-fail-more");
+      if (failMore) {
+        const logText = `Журнал: ${(hub.self_update_launched && hub.self_update_launched.log) || "—"}`;
+        failMore.textContent = selfUpdateFailed
+          ? `${outcome.reason || "неизвестная причина"}. ${logText}`
+          : logText;
       }
     }
     const installerBtn = byId("upd-hub-installer-btn");
-    if (installerBtn) installerBtn.hidden = !selfUpdateFailed;
-    setDetail("upd-hub-detail", hub.status === "error" ? String(hub.detail || "") : "");
+    if (installerBtn) installerBtn.hidden = !(selfUpdateFailed || selfUpdateLost);
+    setDetail("upd-hub-detail", hub.status === "error" && hub.detail
+      ? "Проверка не удалась — нажмите «Проверить обновления»." : "", String(hub.detail || ""));
   }
 
   // --- карточка «Скиллы и плагин» (kind=skills) ---
@@ -4920,7 +5642,8 @@
     const stageBtn = byId("upd-skills-stage-btn");
     if (stageBtn) stageBtn.hidden = !(hasNew && !staged);
 
-    setDetail("upd-skills-detail", skl.status === "error" ? String(skl.detail || "") : "");
+    setDetail("upd-skills-detail", skl.status === "error" && skl.detail
+      ? "Проверка не удалась — нажмите «Проверить обновления»." : "", String(skl.detail || ""));
   }
 
   // --- «Диспетчер стендов» по PyPI в СВОБОДНОЙ редакции (нет лицензии/
@@ -4958,7 +5681,9 @@
     } else {
       setChip("upd-self-chip", null, "", "");
     }
-    setDetail("upd-self-detail", data && data.error ? String(data.error) : "");
+    setDetail("upd-self-detail",
+      data && data.error ? "Проверка не удалась — нажмите «Проверить обновления»." : "",
+      data && data.error ? String(data.error) : "");
 
     const pipBox = byId("upd-self-pip");
     const pipCmd = byId("upd-self-pip-cmd");
@@ -4981,8 +5706,7 @@
       renderUpdatesBadge(lastCompanionStatus);
     } catch (e) {
       if (!quiet) {
-        const errorEl = byId("updates-error");
-        if (errorEl) errorEl.textContent = describeApiError(e);
+        setNote(byId("updates-error"), describeApiError(e));
       }
     }
   }
@@ -5000,9 +5724,22 @@
       // «проверено …» показывает строка updates-checked-at — второй раз не пишем.
       applyUpdatesEditionView();
     } catch (e) {
-      if (errorEl) errorEl.textContent = describeApiError(e);
+      setNote(errorEl, describeApiError(e));
     } finally {
       clearButtonBusy(btn);
+    }
+  }
+
+  let hubPhaseTimer = null;
+
+  /** Пока окно показывает «Диспетчер обновляется…», перечитывать статус: открытое окно
+   * само не опрашивается и строка пережила бы свой срок. */
+  function scheduleHubPhaseRefresh(status) {
+    clearTimeout(hubPhaseTimer);
+    const hub = hubBlock(status) || {};
+    const failed = !!(hub.self_update_outcome && hub.self_update_outcome.rc !== 0);
+    if (hubSelfUpdateWaiting(hub, hub.current || "", failed)) {
+      hubPhaseTimer = setTimeout(() => refreshCompanionStatus({ quiet: true }), 15000);
     }
   }
 
@@ -5025,8 +5762,10 @@
     renderUpdateModeRow(status);
     renderUpdatesBadge(status);
     updateCompanionActions(status);
+    if (document.querySelector('.settings-pane[data-pane="mcp"].active')) renderMcpPane();
     maybeNotifyUpdates(status);
     if (updatesDialogIsOpen()) applyUpdatesEditionView();
+    scheduleHubPhaseRefresh(status);
 
     const rel = releasesBlock(status);
     byId("updates-checked-at").textContent = rel.last_check_at
@@ -5070,13 +5809,20 @@
     // удалось), пока человек не обновит установщиком или не поднимет права.
     const hubOutcome = (hubBlock(status) || {}).self_update_outcome;
     const hubSelfUpdateFailed = !!(hubOutcome && hubOutcome.rc !== 0);
+    const hubPhase = hubSelfUpdatePhase(hubBlock(status), (hubBlock(status) || {}).current || "",
+      hubSelfUpdateFailed);
     document.querySelectorAll("[data-companion-action]").forEach((btn) => {
       const action = btn.dataset.companionAction;
       const locked = updatesLocked();
       const ok = allowed[action] === true && !companionBusy && !locked;
-      btn.disabled = !ok || (action === "apply_hub" && hubSelfUpdateFailed);
+      btn.disabled = !ok || (action === "apply_hub" && (hubSelfUpdateFailed || hubPhase !== ""));
       if (action === "apply_hub" && hubSelfUpdateFailed) {
-        btn.title = "Самообновление не удалось — обновите установщиком или перезапустите с правами администратора";
+        btn.title = "Самообновление не удалось — обновите установщиком" +
+          (hubOutcome.rc === 2 ? " или перезапустите с правами администратора" : "");
+      } else if (action === "apply_hub" && hubPhase) {
+        btn.title = hubPhase === "waiting"
+          ? "Диспетчер уже обновляется"
+          : "Исход прошлого самообновления неизвестен — обновите установщиком";
       } else if (locked) {
         btn.title = `${updatesLockReason()} — действие недоступно`;
       } else if (companionBusy) {
@@ -5129,7 +5875,7 @@
         errorEl.textContent = "";
         return;
       }
-      if (!quiet) errorEl.textContent = describeApiError(e);
+      if (!quiet) setNote(errorEl, describeApiError(e));
     }
   }
 
@@ -5161,7 +5907,7 @@
       // ждёт человек, нажавший кнопку.
       const data = await apiSend("POST", path, {});
       if (action === "stage_installer" && data && ((data.result || data).reason === "up_to_date")) {
-        toast("Установлена актуальная версия — скачивать нечего");
+        if (btn.id !== "upd-hub-installer-btn") toast("Установлена актуальная версия — скачивать нечего");
       } else {
         toast(COMPANION_ACTION_DONE[action] || "Готово");
       }
@@ -5181,7 +5927,7 @@
         renderCompanionStatus(data.status);
       }
     } catch (e) {
-      errorEl.textContent = describeApiError(e);
+      setNote(errorEl, describeApiError(e));
     } finally {
       companionBusy = false;
       clearButtonBusy(btn);
@@ -5227,6 +5973,7 @@
       // сценарии: предпросмотр/подтверждение, ожидание перезапуска.
       btn.addEventListener("click", () => {
         const action = btn.dataset.companionAction;
+        if (btn.id === "upd-hub-installer-btn") return repairHubByInstaller(btn);
         if (action === "apply_installer") return installUpdateFlow(btn);
         if (action === "apply_hub") return applyHubFlow(btn);
         return runCompanionAction(action, btn);
@@ -5247,7 +5994,8 @@
         const text = cmdEl ? cmdEl.textContent : "";
         try {
           await navigator.clipboard.writeText(text);
-          toast("Команда pip скопирована");
+          toast("Скопирована команда обновления диспетчера. Выполните её в терминале " +
+            "(PowerShell или cmd) и перезапустите диспетчер.");
         } catch (e) {
           toast("Не удалось скопировать — выделите текст вручную");
         }
@@ -6011,7 +6759,8 @@
       toast("Для этой причины готового текста для ИТ нет — пришлите издателю диагностику.");
       return;
     }
-    await copyText(text);
+    await copyText(text, "Скопирован текст для ИТ-службы. Вставьте его в письмо или заявку " +
+      "в вашу ИТ-службу.");
   }
 
   /** «Повторить активацию»: фоновая попытка мимо часового интервала MCP. Кнопка не
@@ -6294,6 +7043,8 @@
     renderCliHint(snapshot);
     renderMcpVersion();
     renderAboutUpdates();
+    renderMcpChip();
+    if (document.querySelector('.settings-pane[data-pane="mcp"].active')) renderMcpPane();
     maybeShowLicenseCritModal(snapshot);
     maybeAutoNetProbe(snapshot);
   }
@@ -7190,8 +7941,7 @@
       }
       try {
         const data = await apiGet(`/api/secret/${encodeURIComponent(ref)}`);
-        statusEl.textContent = data.has_secret ? "секрет задан" : "секрет НЕ задан";
-        statusEl.style.color = data.has_secret ? "var(--bpmkit-ok)" : "var(--bpmkit-down)";
+        paintSecretStatus(statusEl, data.state || (data.has_secret ? "present" : "absent"));
       } catch (e) {
         statusEl.textContent = `ошибка: ${describeApiError(e)}`;
       }
@@ -7340,6 +8090,7 @@
     setupRegisterModal();
     setupAgentTab();
     setupRemoteModeTab();
+    setupMcpPane();
     setupUpdatesDialog();
     setupLicensePane();
     setupDiagBundle();

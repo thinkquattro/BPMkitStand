@@ -1,5 +1,7 @@
 """Тесты моделей ядра: Stand и StandStatus — конструирование из словаря и обратно."""
 
+import pytest
+
 from standkit.models import HostKind, ProbeState, Stand, StandStatus, Transport
 
 
@@ -475,3 +477,57 @@ def test_string_redis_port_round_trips_as_int():
     # "6379" из старого реестра после записи обязано стать числом, а не строкой.
     stand = Stand.from_dict("s", {"stand_dir": "/opt/x", "redis_host": "h", "redis_port": "6379"})
     assert stand.to_dict()["redis_port"] == 6379
+
+
+class TestServerRecord:
+    """Запись transport=server (BPMkit Server): сохранение не портит и не теряет поля."""
+
+    _RECORD = {
+        "transport": "server",
+        "server_url": "https://bpmkit.example.test",
+        "server_stand": "crm-test",
+        "server_secret_ref": "bpmkit:srv:server",
+        "environment": "dev",
+        "project_docs_root": "D:/docs/srv",
+        "vendor_name": "Vendor",
+        "schema_prefix": "Usr",
+    }
+
+    def test_roundtrip_adds_no_local_fields_and_keeps_every_field(self):
+        stand = Stand.from_dict("srv", dict(self._RECORD))
+        assert stand.to_dict() == self._RECORD
+        assert stand.validate() == []
+        # запись, испорченная прежней версией (дефолты локального стенда), лечится
+        spoiled = dict(self._RECORD, admin_user="Supervisor", stand_dir="", secret_ref_db=None)
+        assert Stand.from_dict("srv", spoiled).to_dict() == self._RECORD
+
+    def test_validate_refuses_incomplete_record_and_stand_secrets(self):
+        for bad in (
+            {"server_url": "http://bpmkit.example.test"},
+            {"server_url": ""},
+            {"server_stand": ""},
+            {"server_secret_ref": "bpk_d_not-a-ref"},
+            {"secret_ref_db": "standkit:srv:db"},
+            {"stand_dir": "D:/stands/srv"},
+        ):
+            errors = Stand.from_dict("srv", dict(self._RECORD, **bad)).validate()
+            assert errors, bad
+            assert "bpk_d_not-a-ref" not in " ".join(errors)
+
+
+@pytest.mark.parametrize(
+    "extra, effective",
+    [
+        ({"stand_url": "https://crm.example.test"}, "http"),
+        ({"stand_host": "crm.example.test", "stand_port": 443}, "http"),
+        # агент на машине стенда со своим портом -- настоящий агент
+        ({"stand_url": "https://crm.example.test:8443"}, "agent"),
+        ({"stand_url": "https://other.example.test"}, "agent"),
+    ],
+)
+def test_agent_url_pointing_at_the_stand_itself_is_http(extra, effective):
+    stand = Stand.from_dict(
+        "s", dict(extra, transport="agent", agent_url="https://crm.example.test", stand_dir="d")
+    )
+    assert stand.effective_transport.value == effective
+    assert bool(stand.transport_warning) == (effective == "http")

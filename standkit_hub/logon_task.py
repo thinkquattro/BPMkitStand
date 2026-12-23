@@ -37,6 +37,8 @@ from standkit.platform import run_console_tree
 from standkit.tempfiles import create_exclusive
 from standkit_hub.config import HubConfig
 from standkit_hub.remote_mode import (
+    _START_TOKEN_WAIT_S,
+    TOKEN_ABSENT,
     RemoteModeController,
     build_serve_argv,
     validate_remote_config,
@@ -201,7 +203,9 @@ class LogonTaskController:
         if expected is None:
             raise LogonTaskError("Не найден BPMkit.exe: укажите путь в Настройки → Основные → "
                                  "«CLI BPMkit» или установите BPMkit.")
-        if not self.remote.token_present(fresh=True):
+        # Отказ -- только на точное «токена нет»; медленный CLI задаче не помеха: serve-http
+        # проверяет токен сам при каждом входе.
+        if self.remote.token_state(fresh=True, wait=_START_TOKEN_WAIT_S) == TOKEN_ABSENT:
             raise LogonTaskError(
                 f"Токен «{self.config.remote_token_ref}» не найден в хранилище секретов BPMkit -- "
                 "задача при входе не поднимет сервер. Сначала нажмите «Сгенерировать токен».")

@@ -23,6 +23,11 @@ standkit_agent.server: хаб должен разворачиваться без
     ни прочитать HttpOnly-cookie, ни продублировать его в заголовок) И
     совпадающий по loopback-хосту и порту ``Origin``/``Referer`` — иначе 403.
   - Никакого CORS (same-origin по дизайну).
+  - Единственное чтение под ``/api/*`` без сессии — ``GET
+    /api/hub/self-update-outcome``: вместо сессии (её обрывает перезапуск) —
+    случайный билет с коротким сроком, выданный вкладке при запуске самообновления, в заголовке
+    ``X-Standkit-Update-Ticket``. Ответ — ``ok``/``failed``/``pending`` и текст
+    причины; чужой или просроченный билет — 404.
   - Статика (``/``, ``/static/*``) отдаётся БЕЗ авторизации — это только
     HTML/JS/CSS-оболочка без данных стенда, авторизация нужна исключительно
     для ``/api/*``.
@@ -56,8 +61,10 @@ import mimetypes
 import os
 import re
 import secrets
+import sys
 import threading
 import time
+from dataclasses import replace
 from datetime import timezone
 from email.utils import formatdate, parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -72,15 +79,24 @@ from standkit import platform as _platform
 from standkit.adopt import parse_tasklist_csv as _parse_tasklist_csv
 from standkit.hosting import HostingError, IisElevationError
 from standkit.lifecycle import AdoptionRequired, AdoptionUnavailable, LifecycleError
-from standkit.models import HostKind, ProbeState, Stand, Transport
+from standkit.models import (
+    SERVER_FOREIGN_FIELDS,
+    HostKind,
+    ProbeState,
+    Stand,
+    Transport,
+    normalize_server_url,
+)
 from standkit.registry import Registry, RegistryError, default_registry_path
 from standkit.secrets import SecretError, delete_secret, has_secret, set_secret
+from standkit.tempfiles import create_exclusive
 from standkit_hub import bpmkit_cookbook as _bpmkit_cookbook
 from standkit_hub import consent_api
 from standkit_hub import diag_api
 from standkit_hub import installed_exe as _installed_exe
 from standkit_hub import license_api
 from standkit_hub import logs_browser
+from standkit_hub import mcp_overview as _mcp_overview
 from standkit_hub import pick_dialog
 from standkit_hub import redis_min
 from standkit_hub import security as _security
@@ -88,11 +104,11 @@ from standkit_hub import stand_probe
 from standkit_hub import self_version as _self_version
 from standkit_hub.agent_control import AgentControlError, AgentController
 from standkit_hub.logon_task import LogonTaskController, LogonTaskError
-from standkit_hub.remote_mode import RemoteModeController, RemoteModeError
+from standkit_hub.remote_mode import TOKEN_PRESENT, RemoteModeController, RemoteModeError
 from standkit_hub import elevation as _elevation
 from standkit_hub import instance as _instance
 from standkit_hub.client import FederatedClient, RemoteCallError
-from standkit_hub.config import (UPDATE_MODES, HubConfig, normalize_idle_shutdown_min,
+from standkit_hub.config import (DEFAULT_REMOTE_TOKEN_REF, UPDATE_MODES, HubConfig, normalize_idle_shutdown_min,
                                  normalize_update_mode, sync_legacy_releases_toggle)
 from standkit_hub.hub_logging import logger as _hub_logger
 from standkit_hub.mutex import release_hub_mutex
@@ -140,7 +156,7 @@ DEFAULT_HUB_PORT = 8770
 HUB_IDENTITY_HEADER = "X-Standkit-Hub"
 
 _STAND_ACTION_RE = re.compile(
-    r"^/api/stand/(?P<name>[^/]+)/(?P<action>status|logs|start|stop|restart|adopt|state|redis-clear)$"
+    r"^/api/stand/(?P<name>[^/]+)/(?P<action>status|logs|start|stop|restart|adopt|state|redis-clear|probe)$"
 )
 # Единственный оставшийся суб-путь "логов" — открытие папки логов в
 # проводнике ОС (POST). Просмотр отдельных файлов лога из UI убран (см.
@@ -257,6 +273,8 @@ _OP_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 # показать только диспетчер. GET — дешёвое чтение (кэш/ленивая проверка),
 # POST .../check — принудительная (та же форма ответа, см. _api_self_version).
 _SELF_VERSION_PATH = "/api/hub/self-version"
+_SELF_UPDATE_OUTCOME_PATH = "/api/hub/self-update-outcome"
+_UPDATE_TICKET_HEADER = "X-Standkit-Update-Ticket"
 _SELF_VERSION_CHECK_PATH = "/api/hub/self-version/check"
 
 # Поля формы регистрации, которые сервер готов принять и записать в Stand —
@@ -292,6 +310,11 @@ _REGISTER_ALLOWED_FIELDS = {
     "redis_port",
     "agent_url",
     "agent_secret_ref",
+    # стенд BPMkit Server: адрес сервера, имя стенда на нём и ССЫЛКА на токен разработчика
+    # (само значение -- отдельным POST /api/secret/<ref> в хранилище BPMkit).
+    "server_url",
+    "server_stand",
+    "server_secret_ref",
     # удалённый (http) стенд — адрес одной строкой (``stand_url``, его же
     # первым читает BPMkit) и учётка администратора: логин и ССЫЛКА на пароль в
     # хранилище секретов (сам пароль через форму не проходит).
@@ -446,7 +469,34 @@ def _normalize_http_record(record: dict, body: dict, *, creating: bool) -> None:
 # игнорирует), если клиент вдруг их пришлёт — защита от того, чтобы кто-то
 # принял отсутствие ошибки за "пароль сохранён". Секреты — только через
 # отдельный secretstore/secret_ref_*, никогда открытым текстом в реестре.
-_REGISTER_FORBIDDEN_FIELDS = {"db_password", "admin_password", "password", "secret", "secret_value"}
+_REGISTER_FORBIDDEN_FIELDS = {"db_password", "admin_password", "password", "secret", "secret_value",
+                              "token", "server_token"}
+
+#: ref токена стенда BPMkit Server по умолчанию -- в том же пространстве имён хранилища, что и
+#: токен удалённого режима (то же имя предлагает stand_register BPMkit).
+_SERVER_SECRET_REF = DEFAULT_REMOTE_TOKEN_REF.split(":", 1)[0] + ":{name}:server"
+
+#: Поля записи, осмысленные только при transport=server.
+_SERVER_FIELDS = ("server_url", "server_stand", "server_secret_ref")
+
+
+def _normalize_server_record(name: str, record: dict) -> None:
+    """Запись стенда BPMkit Server: только её поля, адрес без хвоста /dev/mcp, ref по умолчанию.
+
+    Всё, что относится к локальному или прямому доступу (пути, БД, Redis, агент, движок,
+    администратор, публичный адрес маршрута), у такой записи знает сервер -- снимается."""
+    local_only = set(SERVER_FOREIGN_FIELDS) | {
+        "host_kind", "logs_dir", "stand_host", "stand_port", "stand_scheme", "db_type",
+        "db_host", "db_port", "redis_host", "redis_port", "redis_db", "agent_ca",
+        "agent_verify_tls", "engine", "public_url", "k8s_namespace", "k8s_deployment",
+    }
+    for key in local_only:
+        record.pop(key, None)
+    url, error = normalize_server_url(record.get("server_url"))
+    if not error:
+        record["server_url"] = url
+    if not str(record.get("server_secret_ref") or "").strip():
+        record["server_secret_ref"] = _SERVER_SECRET_REF.format(name=name)
 
 # Человекочитаемые подписи источника логов для сообщений "лог недоступен".
 _LOG_SOURCE_LABELS = {"stand": "Стенд", "bpmkit": "BPMkit"}
@@ -701,6 +751,8 @@ def _redis_number(stand: Stand) -> Optional[int]:
     нигде — используется UI (``/api/stands``), чтобы дизейблить кнопку
     "Очистить Redis" только когда db реально нигде не найден.
     """
+    if stand.transport == Transport.SERVER:
+        return None
     _, _, db = _redis_connect_params(stand)
     return db
 
@@ -855,8 +907,15 @@ def _stand_entry(name: str, stand: Stand, status) -> dict:
         "remote_host": (
             (stand.stand_host or None)
             if stand.effective_transport == Transport.HTTP
+            # у записи «agent на сам стенд» хост берётся из адреса (stand_url), не из дефолта
+            and not (stand.transport == Transport.AGENT and stand.stand_host in ("127.0.0.1", ""))
             else None
         ),
+        # Адрес BPMkit Server у стенда transport=server (колонка «Расположение»).
+        "server_url": (stand.server_url() if stand.transport == Transport.SERVER else None),
+        # Когда последний раз проверен удалённый стенд без агента (они опрашиваются редко,
+        # см. client.REMOTE_PROBE_INTERVAL_SEC); у прочих None.
+        "checked_at": ((status.details.get("checked_at") if status else None) or None),
         # Предупреждение по записи, которую диспетчер трактует не буквально
         # (legacy agent без agent_url → http). None — трактовка прямая.
         "transport_warning": stand.transport_warning,
@@ -1104,6 +1163,38 @@ def companion_update_mode_error(section: object) -> str:
         return ""
     return ("поле companion.update_mode: ожидается одно из "
             + ", ".join(UPDATE_MODES))
+
+
+def _install_needs_admin() -> bool:
+    """Нужны ли права администратора установке обновления.
+
+    Да -- только если каталог установки BPMkit не пишется процессом диспетчера
+    (установка «для всех пользователей» в Program Files); при установке «для меня»
+    он в профиле пользователя. Проверяется созданием файла: ``os.access`` на Windows
+    ACL каталога не читает. Каталог -- того exe, из которого запущен диспетчер, иначе
+    найденной установки. Установки не нашли или не смогли проверить -- нет.
+    """
+    try:
+        if _installed_exe.is_frozen_hub_executable(sys.executable):
+            directory = os.path.dirname(sys.executable)
+        else:
+            dirs = _installed_exe.install_dirs()
+            if not dirs:
+                return False
+            directory = dirs[0]
+        if not os.path.isdir(directory):
+            return False
+        fd, name = create_exclusive(directory, prefix=".bpmkit-hub-write-probe-", attempts=3)
+    except PermissionError:
+        return True
+    except Exception:  # noqa: BLE001 -- best-effort: без признака не тревожим
+        return False
+    try:
+        os.close(fd)
+        os.unlink(name)
+    except OSError:
+        pass
+    return False
 
 
 def companion_patterns_summary(status: object) -> Optional[dict]:
@@ -2093,6 +2184,11 @@ def make_handler(
                 self._send_json(404, {"error": f"стенд '{name}' не найден"})
                 return
             stand = registry.get(name)
+            if stand.transport == Transport.SERVER:
+                # Иначе очистка ушла бы в Redis ЭТОЙ машины (127.0.0.1 по умолчанию).
+                self._send_json(400, {"error": f"стенд '{name}': с ним работает BPMkit Server, "
+                                               "очистка Redis с этой машины недоступна"})
+                return
             host, port, db = _redis_connect_params(stand)
             if db is None:
                 self._send_json(400, {"error": _REDIS_MISSING_DB_MESSAGE})
@@ -2296,6 +2392,11 @@ def make_handler(
                 merged.pop("public_url", None)   # пустое поле «Изменить» снимает адрес
             if str(merged.get("transport") or Transport.LOCAL.value) == Transport.HTTP.value:
                 _normalize_http_record(merged, body, creating=existing is None)
+            if str(merged.get("transport") or "") == Transport.SERVER.value:
+                _normalize_server_record(name, merged)
+            else:
+                for key in _SERVER_FIELDS:
+                    merged.pop(key, None)
             stand = Stand.from_dict(name, merged)
             validation_errors = stand.validate()
             if validation_errors:
@@ -2355,6 +2456,8 @@ def make_handler(
             if poller is not None:
                 poller.poke()
             result: dict = {"ok": True, "name": name}
+            if stand.transport == Transport.SERVER:
+                result["server_secret_ref"] = stand.extra.get("server_secret_ref")
             if update:
                 result["updated"] = True
             if secret_saved:
@@ -2604,7 +2707,8 @@ def make_handler(
             if remote is not None:
                 # токен удалённого режима читает serve-http из хранилища BPMkit --
                 # статус спрашиваем у него (через CLI), а не у хранилища standkit.
-                self._send_json(200, {"ref": ref, "has_secret": remote.token_present()})
+                state = remote.token_state()
+                self._send_json(200, {"ref": ref, "has_secret": state == TOKEN_PRESENT, "state": state})
                 return
             self._send_json(200, {"ref": ref, "has_secret": has_secret(ref)})
 
@@ -2617,6 +2721,14 @@ def make_handler(
             configured = str(getattr(config, "remote_token_ref", "") or "").strip()
             if configured and configured == ref:
                 return RemoteModeController(config)
+            # Токен стенда BPMkit Server читает тоже BPMkit -- в то же хранилище, тем же путём.
+            try:
+                stands = _load_registry(config).list()
+            except RegistryError:
+                return None
+            for stand in stands:
+                if stand.transport == Transport.SERVER and stand.extra.get("server_secret_ref") == ref:
+                    return RemoteModeController(replace(config, remote_token_ref=ref))
             return None
 
         def _api_secret_post(self, ref: str) -> None:
@@ -2689,6 +2801,52 @@ def make_handler(
                 self._send_json(400, {"error": str(exc)})
                 return
             self._send_json(200, {"ok": stopped})
+
+        # --- API: раздел настроек «MCP-сервер» ---
+
+        def _api_mcp_overview(self, parsed) -> None:
+            """``GET /api/mcp/overview`` -- живые процессы MCP, хосты и их конфиги (CLI
+            BPMkit ``setup detect-clients``), подключение по сети. ``?force=1`` -- мимо кэша."""
+            qs = parse_qs(parsed.query)
+            force = (qs.get("force") or ["0"])[0] == "1"
+            config = _load_config(config_path)
+            try:
+                remote = RemoteModeController(config).status()
+            except Exception:  # noqa: BLE001 - раздел не падает из-за удалённого режима
+                remote = {}
+            self._send_json(200, _mcp_overview.overview(config, force=force,
+                                                        remote_status=remote))
+
+        def _api_mcp_restart(self) -> None:
+            """``POST /api/mcp/restart`` -- завершить процессы MCP по живым маркерам."""
+            result = _mcp_overview.restart()
+            self._send_json(200 if result.get("ok") else 409, result)
+
+        def _api_remote_token_reveal(self) -> None:
+            """``POST /api/remote/token/reveal`` -- значение токена подключения по сети для
+            кнопки «Скопировать токен». Только мутационная авторизация (CSRF + локальный
+            Origin); значение не логируется."""
+            ok, value = _mcp_overview.reveal_token(_load_config(config_path))
+            if not ok:
+                self._send_json(400, {"error": value})
+                return
+            self._send_json(200, {"ok": True, "token": value})
+
+        def _api_stand_probe(self, name: str) -> None:
+            """``POST /api/stand/<имя>/probe`` -- свежая проба одного стенда мимо редкого
+            опроса удалённых (кнопка «Обновить» в строке)."""
+            config = _load_config(config_path)
+            try:
+                registry = _load_registry(config)
+                stand = registry.get(name)
+            except (RegistryError, KeyError) as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            status = FederatedClient(registry).probe_now(name)
+            poller = self._poller()
+            if poller is not None:
+                poller.poke()
+            self._send_json(200, _stand_entry(name, stand, status))
 
         # --- API: удалённый режим BPMkit (serve-http) ---
 
@@ -2779,15 +2937,18 @@ def make_handler(
             у кого — см. ``_watch_restart_result``).
             """
             can_restart, reason = _elevation.can_restart_elevated()
+            elevated = _platform.is_elevated()
             with self.server.restart_lock:
                 restart_state = dict(self.server.restart_state) if self.server.restart_state else None
             self._send_json(
                 200,
                 {
                     "supported": _elevation.elevation_supported(),
-                    "elevated": _platform.is_elevated(),
+                    "elevated": elevated,
                     "can_restart": can_restart,
                     "reason": reason,
+                    # Пробу записи делаем только без прав: с ними вопроса нет.
+                    "install_needs_admin": elevated is False and _install_needs_admin(),
                     "user": _platform.current_user_name(),
                     "restart": restart_state,
                 },
@@ -3622,6 +3783,26 @@ def make_handler(
                 status["patterns"] = patterns
             self._send_json(200, status)
 
+        def _api_self_update_outcome(self) -> None:
+            """Исход самообновления для вкладки, чья сессия оборвана перезапуском.
+
+            Авторизация — билет, а не сессия (см. шапку модуля). Любой отказ — один
+            и тот же 404: ни редакция, ни факт обновления без билета не видны."""
+            ticket = self.headers.get(_UPDATE_TICKET_HEADER)
+            outcome = None
+            if ticket and companion_available():
+                try:
+                    runner = self._companion_scheduler()
+                    if runner is None:
+                        runner = _companion_runner.build_runner(config_path)
+                    outcome = runner.self_update_outcome_by_ticket(ticket)
+                except Exception:  # noqa: BLE001 - без исхода вкладка скажет «неизвестно»
+                    outcome = None
+            if not outcome:
+                self._send_json(404, {"error": "not found"})
+                return
+            self._send_json(200, {"state": outcome["state"], "reason": outcome["reason"]})
+
         def _api_companion_patterns_stats(self) -> None:
             """Счётчик библиотеки паттернов и статус сверки индекса для окна «Обновления».
 
@@ -3797,6 +3978,11 @@ def make_handler(
                 self._api_version()
                 return
 
+            if path == _SELF_UPDATE_OUTCOME_PATH:
+                # без _authorize_read намеренно: см. _api_self_update_outcome.
+                self._api_self_update_outcome()
+                return
+
             if path == _SELF_VERSION_PATH:
                 # работает БЕЗ лицензии (обычный _authorize_read, как у
                 # прочих GET /api/*) — свободная редакция обязана уметь показать
@@ -3816,6 +4002,11 @@ def make_handler(
                 if not self._authorize_read():
                     return
                 self._api_remote_status()
+                return
+            if path == "/api/mcp/overview":
+                if not self._authorize_read():
+                    return
+                self._api_mcp_overview(parsed)
                 return
             if path == "/api/remote/logon-task":
                 if not self._authorize_read():
@@ -3981,6 +4172,16 @@ def make_handler(
                 if not self._authorize_mutation():
                     return
                 self._api_remote_token_generate()
+                return
+            if path == "/api/remote/token/reveal":
+                if not self._authorize_mutation():
+                    return
+                self._api_remote_token_reveal()
+                return
+            if path == "/api/mcp/restart":
+                if not self._authorize_mutation():
+                    return
+                self._api_mcp_restart()
                 return
             if path == "/api/remote/logon-task":
                 if not self._authorize_mutation():
@@ -4172,6 +4373,14 @@ def make_handler(
                     self._send_json(400, {"error": "invalid stand name"})
                     return
                 self._api_stand_redis_clear(m.group("name"))
+                return
+            if m and m.group("action") == "probe":
+                if not self._authorize_mutation():
+                    return
+                if not _security.validate_stand_name(m.group("name")):
+                    self._send_json(400, {"error": "invalid stand name"})
+                    return
+                self._api_stand_probe(m.group("name"))
                 return
 
             self._send_unknown_api_route()

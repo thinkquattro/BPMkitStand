@@ -36,7 +36,8 @@ def _never_run_real_cli(monkeypatch):
     """Статус токена спрашивает CLI BPMkit. Набор не запускает настоящий процесс:
     по умолчанию «токена нет» (rc=1); тесты хранилища подставляют свой двойник."""
     rm.invalidate_token_cache()
-    monkeypatch.setattr(rm, "default_cli_runner", lambda argv, env=None, timeout=None: (1, "", ""))
+    monkeypatch.setattr(rm, "default_cli_runner",
+                        lambda argv, env=None, timeout=None: (1, '{"ok": false, "present": false}', ""))
     yield
     rm.invalidate_token_cache()
 HEALTH = {"ok": True, "version": "1.2.16", "profile": "default", "tools": 40,
@@ -442,7 +443,8 @@ def test_ui_has_remote_pane_and_wiring():
     web = Path(server_module.__file__).parent / "web"
     html = (web / "index.html").read_text(encoding="utf-8")
     js = (web / "app.js").read_text(encoding="utf-8")
-    assert 'data-pane="mcp-remote"' in html
+    # подключение по сети живёт подразделом раздела «MCP-сервер»
+    assert 'data-pane="mcp"' in html and 'id="mcp-net"' in html
     for name in ("remote_host", "remote_port", "remote_profile", "remote_token_ref",
                  "remote_allow_query_token", "remote_autostart"):
         assert f'name="{name}"' in html
@@ -539,7 +541,15 @@ class TestGap612TokenInBpmkitStore:
         c.status()
         assert len(cli.calls) == 1                      # опрос UI не плодит процессы BPMkit.exe
         c.start()
-        assert len(cli.calls) == 2                      # а перед запуском проверка свежая
+        assert len(cli.calls) == 1                      # недавнее «есть» перед запуском не перепроверяем
+
+    def test_start_rechecks_cached_absence(self, tmp_path, fresh_token_cache):
+        """Токен создали командой в терминале: старое «нет» из кэша запуску не мешает."""
+        cli = _FakeBpmkitCli()
+        w, c = _ctl(tmp_path, cli)
+        assert c.status()["token_state"] == "absent"
+        cli.store[DEFAULT_REMOTE_TOKEN_REF] = "x" * 32
+        assert c.start().healthy is True
 
     def test_generate_then_start_end_to_end(self, tmp_path, fresh_token_cache):
         cli = _FakeBpmkitCli()
@@ -739,12 +749,13 @@ class TestGap1486TokenCliTimeouts:
         assert ok, message
         assert cli.timeouts[-1] >= 60
 
-    def test_status_poll_stays_bounded_but_above_cold_start(self, tmp_path, fresh_token_cache):
+    def test_status_check_outlives_cold_start_under_load(self, tmp_path, fresh_token_cache):
+        """Холодный старт под нагрузкой -- 81 с; страница столько не ждёт, проверка фоновая."""
         cli = self._SlowCli()
         _w, c = _ctl(tmp_path, cli)
         c.token_present(fresh=True)
-        t = cli.timeouts[-1]
-        assert cli.COLD_START_S < t <= 45, "статус опрашивается часто: ждать минуту нельзя"
+        assert cli.timeouts[-1] > 81
+        assert rm._TOKEN_STATUS_WAIT_S <= 3
 
     def test_constants_are_ordered(self):
         assert rm._TOKEN_CLI_TIMEOUT_S > 17.5
@@ -775,7 +786,7 @@ def test_autostart_without_token_caches_negative_answer_and_warns_once(tmp_path)
 
     def runner(argv, env=None, timeout=0):
         calls.append(argv)
-        return 1, "", ""
+        return 1, '{"ok": false, "present": false}', ""
 
     kw = dict(cli_resolver=lambda: CLI, cli_runner=runner, probe=lambda h, p: None)
     first = rm.autostart(cfg, **kw)
@@ -793,7 +804,7 @@ def test_token_generation_invalidates_negative_autostart_cache(tmp_path):
     state = {"rc": 1}
 
     def runner(argv, env=None, timeout=0):
-        return (0, "", "") if "--generate" in argv else (state["rc"], "", "")
+        return (0, "", "") if "--generate" in argv else (state["rc"], '{"present": false}', "")
 
     kw = dict(cli_resolver=lambda: CLI, cli_runner=runner, spawn=w.spawn,
               alive=lambda p: p in w.alive_pids, probe=lambda h, p: w.health,
@@ -802,3 +813,200 @@ def test_token_generation_invalidates_negative_autostart_cache(tmp_path):
     controller = rm.RemoteModeController(cfg, **kw)
     ok, _msg = controller.generate_token()
     assert ok and controller._read_absent_marker() is None
+
+
+class TestSlowCliIsNotMissingToken:
+    """Медленный ``BPMkit.exe``: один процесс проверки на диспетчер, «не ответил» != «нет»."""
+
+    def test_parallel_polls_share_one_process_and_do_not_wait_for_it(
+            self, tmp_path, monkeypatch, fresh_token_cache):
+        import threading
+        monkeypatch.setattr(rm, "_TOKEN_STATUS_WAIT_S", 0.05)
+        release, calls = threading.Event(), []
+
+        def slow(argv, env=None, timeout=None):
+            calls.append(argv)
+            release.wait(10)
+            return 0, "{}", ""
+        states = []
+
+        def poll():
+            _w, c = _ctl(tmp_path, slow)            # контроллер создаётся на каждый запрос
+            states.append(c.token_state(wait=0.05))
+        threads = [threading.Thread(target=poll) for _ in range(15)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        assert states == ["checking"] * 15 and len(calls) == 1
+        release.set()
+        _w, c = _ctl(tmp_path, slow)
+        assert c.token_state(wait=10) == "present"
+        assert c.token_state() == "present" and len(calls) == 1   # срок кэша -- от конца проверки
+
+    @pytest.mark.parametrize("answer", [
+        (-1, "", "BPMkit.exe не ответил за 120 с"),
+        (1, "", "Traceback: MemoryError"),
+        (1, "", ""),                                        # упал молча: это не «токена нет»
+        (1, json.dumps({"ok": False, "error": "хранилище секретов не читается"}), ""),
+    ])
+    def test_unanswered_check_starts_server_instead_of_claiming_no_token(
+            self, tmp_path, fresh_token_cache, answer):
+        w, c = _ctl(tmp_path, lambda argv, env=None, timeout=None: answer)
+        st = c.status()
+        assert st["token_state"] == "unknown" and st["token_present"] is False
+        assert c.start().healthy is True and len(w.spawned) == 1
+
+    def test_answer_taken_before_generation_does_not_hide_new_token(self, tmp_path, fresh_token_cache):
+        import threading
+        release, entered = threading.Event(), threading.Event()
+
+        def runner(argv, env=None, timeout=None):
+            if "--status" in argv:
+                entered.set()
+                release.wait(10)
+                return 1, json.dumps({"ok": False, "present": False}), ""
+            return 0, "{}", ""
+        _w, c = _ctl(tmp_path, runner)
+        assert c.token_state(wait=0.01) == "checking" and entered.wait(5)
+        assert c.generate_token()[0] is True
+        assert c.status()["token_present"] is True
+        release.set()
+        assert c.status()["token_present"] is True
+
+    @pytest.mark.parametrize("created_by", ["button", "terminal"])
+    def test_start_ignores_absence_seen_before_token_was_created(
+            self, tmp_path, fresh_token_cache, created_by):
+        """«Запустить» застало проверку, начатую до создания токена: её «нет» не ответ, метка
+        «токена нет» не остаётся, автозапуск не пропускается."""
+        import threading
+        store, statuses = set(), []
+        entered, release, joined = threading.Event(), threading.Event(), threading.Event()
+
+        def runner(argv, env=None, timeout=None):
+            if "--status" not in argv:
+                store.add("token")
+                return 0, "{}", ""
+            statuses.append(argv)
+            present = bool(store)                           # снимок -- на начало процесса
+            if len(statuses) == 1:
+                entered.set()
+                release.wait(10)
+            return (0 if present else 1), json.dumps({"ok": present, "present": present}), ""
+        w, c = _ctl(tmp_path, runner, remote_autostart=True)
+        assert c.token_state(wait=0.01) == "checking" and entered.wait(5)
+        out = {}
+
+        def start():
+            joined.set()
+            try:
+                out["result"] = c.start()
+            except RemoteModeError as exc:
+                out["error"] = str(exc)
+        if created_by == "terminal":
+            store.add("token")
+        t = threading.Thread(target=start)
+        t.start()
+        assert joined.wait(5)
+        t.join(0.3)                                         # «Запустить» уже ждёт старую проверку
+        if created_by == "button":
+            assert c.generate_token()[0] is True
+        release.set()
+        t.join(10)
+        assert "error" not in out and out["result"].healthy is True
+        assert c._read_absent_marker() is None
+        assert c.token_state() == "present"
+
+    def test_only_one_check_process_even_after_failed_generation(self, tmp_path, fresh_token_cache):
+        """Создание токена не удалось, пока шла проверка: новая ждёт конца старой."""
+        import threading
+        lock, release, entered = threading.Lock(), threading.Event(), threading.Event()
+        seen = {"now": 0, "max": 0, "total": 0}
+
+        def runner(argv, env=None, timeout=None):
+            if "--generate" in argv:
+                return -1, "", "BPMkit.exe не ответил за 180 с"
+            with lock:
+                seen["now"] += 1
+                seen["total"] += 1
+                seen["max"] = max(seen["max"], seen["now"])
+            entered.set()
+            release.wait(10)
+            with lock:
+                seen["now"] -= 1
+            return 0, "{}", ""
+        _w, c = _ctl(tmp_path, runner)
+        assert c.token_state(wait=0.01) == "checking" and entered.wait(5)
+        assert c.generate_token()[0] is False
+        assert c.token_state(wait=0.2) == "checking"        # новая проверка стоит в очереди
+        assert seen["total"] == 1
+        release.set()
+        assert c.token_state(wait=10) == "present"
+        assert seen["max"] == 1 and seen["total"] == 2
+
+    def test_second_generation_waits_for_the_first(self, tmp_path, fresh_token_cache):
+        _w, c = _ctl(tmp_path, _FakeBpmkitCli())
+        with rm._TOKEN_WRITE_LOCK:
+            ok, message = c.generate_token()
+            assert ok is False and "уже создаётся" in message
+            assert c.token_state() == "checking"            # проверка записи не мешает
+        assert c.generate_token()[0] is True
+
+    def test_late_death_of_server_is_explained(self, tmp_path, fresh_token_cache):
+        """Процесс умер после ответа кнопки: причина из журнала видна в состоянии."""
+        cli = _FakeBpmkitCli()
+        cli.store[DEFAULT_REMOTE_TOKEN_REF] = "x" * 32
+        w, c = _ctl(tmp_path, cli)
+        w.health_after_spawn = None
+        assert c.start().healthy is False
+        assert c.status()["state"] == "starting"
+        log = c._log_file()
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("токен не найден (fail-closed)", encoding="utf-8")
+        w.alive_pids.clear()
+        for _ in range(2):                                  # видят все вкладки, не только первая
+            assert "fail-closed" in c.status()["last_error"]
+        c.stop()
+        assert "last_error" not in c.status()
+
+    def test_ui_polls_only_open_section_without_overlap(self):
+        js = (Path(server_module.__file__).parent / "web" / "app.js").read_text(encoding="utf-8")
+        body = js[js.index("async function refreshRemoteStatus()"):]
+        body = body[:body.index("\n  }\n")]
+        for guard in ("remoteStatusBusy", "remoteActionBusy", "remotePaneVisible()"):
+            assert guard in body[:body.index("apiGet")]
+        assert "проверить токен не удалось" in js
+
+
+def test_parallel_consent_and_hosts_requests_share_one_process(tmp_path, monkeypatch):
+    """Опрос из нескольких вкладок не множит процессы ``BPMkit.exe``."""
+    import threading
+    import time
+    from standkit_hub import consent_api, mcp_overview
+    calls = []
+
+    def slow_hosts(argv, env=None, timeout=None):
+        calls.append(argv)
+        time.sleep(0.3)
+        return 0, json.dumps({"clients": []}), ""
+
+    def slow_consent(argv):
+        calls.append(argv)
+        time.sleep(0.3)
+        return -1, "", "timed out"
+    monkeypatch.setattr(mcp_overview.license_api, "find_cli", lambda settings, **kw: list(CLI))
+    monkeypatch.setattr(consent_api, "_resolve_cli", lambda settings, **kw: (list(CLI), "settings"))
+    mcp_overview.invalidate()
+    consent_api.invalidate_cache()
+    cfg = _cfg(tmp_path)
+    for job in (lambda: mcp_overview.hosts(cfg, runner=slow_hosts),
+                lambda: consent_api.consent_info(cfg.companion, run=slow_consent)):
+        calls.clear()
+        threads = [threading.Thread(target=job) for _ in range(5)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        assert len(calls) == 1
+    mcp_overview.invalidate()
+    consent_api.invalidate_cache()

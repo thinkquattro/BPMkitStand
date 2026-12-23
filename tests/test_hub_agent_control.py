@@ -103,7 +103,10 @@ def test_build_agent_argv_never_includes_secret_values():
 def test_validate_agent_config_reports_missing_token_ref():
     cfg = _minimal_config(token_ref="")
     problems = validate_agent_config(cfg)
-    assert any("token_ref" in p for p in problems)
+    # текст ведёт к полю раздела «Локальный агент», а не к несуществующей панели.
+    assert any(p == "Не задан токен управления. Нажмите «Задать» в поле «Токен управления» ниже."
+               for p in problems)
+    assert not any("Агент по умолчанию" in p for p in problems)
 
 
 def test_validate_agent_config_reports_missing_registry_path():

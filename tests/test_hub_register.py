@@ -12,9 +12,11 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from urllib.parse import quote
 
 import standkit_hub.server as server_module
 from standkit.registry import Registry
+from standkit_hub.config import DEFAULT_REMOTE_TOKEN_REF
 from standkit_hub.server import _REGISTER_ALLOWED_FIELDS
 
 from tests.test_hub_server import _request, _start_hub, _write_config
@@ -720,7 +722,7 @@ class TestGap1037HttpStandForm:
         html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
         assert 'name="stand_url"' in html and 'name="admin_user"' in html
         assert 'name="secret_ref_admin"' in html and 'name="has_db"' in html
-        assert html.count('data-hide-when-transport="http"') >= 3
+        assert html.count('data-hide-when-transport="http server"') >= 3
         assert "data-db-block" in html
         js = _app_js()
         assert "data-hide-when-transport" in js and "[data-db-block]" in js
@@ -865,3 +867,92 @@ class TestGap1463PublicUrl:
         assert 'id="register-public-url-empty-hint"' in html
         assert "public_url" in _client_register_field_names()
         assert "public_url" in _REGISTER_ALLOWED_FIELDS
+
+
+_REF = DEFAULT_REMOTE_TOKEN_REF.split(":", 1)[0] + ":srv:server"
+
+
+class TestServerStandForm:
+    """Регистрация «BPMkit Server» формой диспетчера."""
+
+    _FORM = {
+        "name": "srv",
+        "transport": "server",
+        "server_url": "https://bpmkit.example.test/dev/mcp",
+        "server_stand": "crm-test",
+    }
+    _RECORD = {
+        "transport": "server",
+        "server_url": "https://bpmkit.example.test",
+        "server_stand": "crm-test",
+        "server_secret_ref": _REF,
+    }
+
+    def _hub(self, tmp_path):
+        base_url, token, _config, registry_path, _ = _start_hub(tmp_path, stand_name="existing")
+
+        def post(path, payload):
+            return _request(base_url, path, token=token, method="POST", origin=base_url,
+                            body=payload)[:2]
+
+        return post, registry_path
+
+    @staticmethod
+    def _record(registry_path, name="srv"):
+        return json.loads(registry_path.read_text(encoding="utf-8"))["projects"][name]
+
+    def test_register_edit_and_neighbour_save_keep_server_record_intact(self, tmp_path):
+        post, registry_path = self._hub(tmp_path)
+        # локальные поля, если их всё-таки прислали, в запись не попадают
+        status, body = post("/api/stand/register", dict(
+            self._FORM, stand_dir="D:/x", secret_ref_db="standkit:srv:db", db_name="x",
+            admin_user="Supervisor", redis_port="6379"))
+        assert status == 200, body
+        assert self._record(registry_path) == self._RECORD
+        status, body = post("/api/stand/update", dict(self._FORM, description="Тест"))
+        assert status == 200, body
+        assert self._record(registry_path) == dict(self._RECORD, description="Тест")
+        status, body = post("/api/stand/register",
+                            {"name": "other", "transport": "local", "stand_dir": "D:/y"})
+        assert status == 200, body
+        assert self._record(registry_path) == dict(self._RECORD, description="Тест")
+
+    def test_bad_server_fields_and_token_in_body_are_refused(self, tmp_path):
+        post, registry_path = self._hub(tmp_path)
+        for bad in ({"server_url": "http://bpmkit.example.test"},
+                    {"server_stand": ""},
+                    {"server_secret_ref": "bpk_d_VALUE"},
+                    {"server_token": "bpk_d_VALUE"}):
+            status, body = post("/api/stand/register", dict(self._FORM, **bad))
+            assert status == 400, bad
+            assert "bpk_d_VALUE" not in json.dumps(body, ensure_ascii=False)
+        assert "srv" not in Registry.load(registry_path).names()
+
+    def test_impossible_actions_refuse_and_token_goes_to_bpmkit_store(self, tmp_path, monkeypatch):
+        stored, flushed = [], []
+        monkeypatch.setattr(server_module.RemoteModeController, "set_token",
+                            lambda self, value: (stored.append(
+                                (self.config.remote_token_ref, value)) or True, "ok"))
+        monkeypatch.setattr(server_module, "set_secret",
+                            lambda *a: pytest.fail("токен сервера мимо хранилища BPMkit"))
+        monkeypatch.setattr(server_module.redis_min, "flush_db", lambda *a: flushed.append(a))
+        post, registry_path = self._hub(tmp_path)
+        assert post("/api/stand/register", self._FORM)[0] == 200
+        status, body = post(f"/api/secret/{quote(_REF, safe='')}", {"value": "bpk_d_VALUE"})
+        assert status == 200, body
+        assert stored == [(_REF, "bpk_d_VALUE")]
+        assert "bpk_d_VALUE" not in registry_path.read_text(encoding="utf-8")
+        for action in ("start", "stop", "restart", "redis-clear"):
+            status, body = post(f"/api/stand/srv/{action}", {})
+            assert status == 400 and "BPMkit Server" in body["error"], (action, body)
+        assert flushed == []
+
+    def test_form_has_server_type_and_protected_token_input(self):
+        html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+        assert '<option value="server">' in html
+        assert 'type="password" name="server_token"' in html
+        names = _client_register_field_names()
+        for field in ("server_url", "server_stand", "server_secret_ref"):
+            assert f'name="{field}"' in html
+            assert field in names and field in _REGISTER_ALLOWED_FIELDS
+        assert "server_token" not in names

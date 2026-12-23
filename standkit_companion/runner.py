@@ -79,7 +79,7 @@ from typing import Callable, Optional
 from standkit import __version__ as _hub_version
 
 from . import (__version__, autoupdate, candidates, context, cookbook, hub_channel,
-              patterns, releases, revocations, skills_channel, tick_memory)
+              mcp_runtime, patterns, releases, revocations, skills_channel, tick_memory)
 from .backend import BackendClient
 from .errors import ChannelError, CompanionError, ContextUnavailable, NotModified
 from .state import SHARED_KEYS, STATE_FILE_NAME, CompanionState, index_sync_summary
@@ -1310,7 +1310,13 @@ class CompanionRunner:
     # -- статус ---------------------------------------------------------------------------
     def _state_summary(self) -> dict:
         """Сводка состояния + версии, которые автоматика не ставит (для окна «Обновления»)."""
-        summary = self._state.summary(disk_version=self._disk_version())
+        try:
+            # живые процессы MCP по маркерам -- окно «Обновления» и чип шапки.
+            processes = mcp_runtime.live_processes()
+        except Exception:  # noqa: BLE001 - статус не вправе падать из-за маркеров
+            processes = None
+        summary = self._state.summary(disk_version=self._disk_version(),
+                                      mcp_processes=processes)
         block = summary.get("releases")
         if isinstance(block, dict):
             try:
@@ -1421,6 +1427,10 @@ class CompanionRunner:
             return hub_channel.hub_status(self._state)
         except Exception:  # noqa: BLE001 - статус не имеет права упасть из-за диска
             return {"mode": None, "frozen": hub_channel.is_frozen_hub(), "staged": None}
+
+    def self_update_outcome_by_ticket(self, ticket: Optional[str]) -> Optional[dict]:
+        """Исход самообновления по билету вкладки (см. `hub_channel.outcome_by_ticket`)."""
+        return hub_channel.outcome_by_ticket(self._state, ticket)
 
     def _skills_status(self) -> dict:
         try:
