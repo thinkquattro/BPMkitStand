@@ -92,6 +92,7 @@ from standkit.secrets import SecretError, delete_secret, has_secret, set_secret
 from standkit.tempfiles import create_exclusive
 from standkit_hub import bpmkit_cookbook as _bpmkit_cookbook
 from standkit_hub import consent_api
+from standkit_hub import data_mode_api
 from standkit_hub import diag_api
 from standkit_hub import installed_exe as _installed_exe
 from standkit_hub import license_api
@@ -3680,6 +3681,39 @@ def make_handler(
                 return
             self._send_json(200, snapshot)
 
+        # --- API: режим данных стенда ---
+        #
+        # Отдельный маршрут, а не часть согласий: согласия живут в CLI BPMkit, режим — в
+        # записи стенда реестра (standkit_hub/data_mode_api.py). Доступен и без CLI.
+
+        def _api_data_mode_get(self) -> None:
+            try:
+                info = data_mode_api.data_mode_info(_registry_path_of(_load_config(config_path)))
+            except data_mode_api.DataModeError as exc:
+                self._send_json(exc.status, {"ok": False, "error": exc.error})
+                return
+            self._send_json(200, info)
+
+        def _api_data_mode_post(self) -> None:
+            """Тело: ``stand``, ``mode`` и, по желанию, ``mask_columns`` (список имён колонок)."""
+            body = self._read_json_body(max_bytes=max_body_bytes)
+            if body is None:
+                return
+            unknown = sorted(set(body.keys()) - {"stand", "mode", "mask_columns"})
+            if unknown:
+                self._send_json(400, {"ok": False,
+                                      "error": f"неизвестное поле в теле запроса: {unknown[0]}"})
+                return
+            try:
+                info = data_mode_api.data_mode_set(
+                    _registry_path_of(_load_config(config_path)), body.get("stand"),
+                    body.get("mode"), body.get("mask_columns"))
+            except data_mode_api.DataModeError as exc:
+                self._send_json(exc.status, {"ok": False, "error": exc.error})
+                return
+            invalidate_caches()
+            self._send_json(200, info)
+
         # --- API: нативный выбор файла/каталога ---
 
         def _api_pick(self) -> None:
@@ -4029,6 +4063,12 @@ def make_handler(
                 self._api_consent_get()
                 return
 
+            if path == "/api/data-mode":
+                if not self._authorize_read():
+                    return
+                self._api_data_mode_get()
+                return
+
             if path == "/api/companion/status":
                 # Чтение статуса канала — обычный GET /api/*: токен из cookie
                 # ИЛИ заголовка. Отвечает и при выключенном канале (см.
@@ -4259,6 +4299,13 @@ def make_handler(
                 if not self._authorize_mutation():
                     return
                 self._api_consent_post()
+                return
+
+            if path == "/api/data-mode":
+                # Ослабление режима открывает данные стенда модели: контур мутаций тот же.
+                if not self._authorize_mutation():
+                    return
+                self._api_data_mode_post()
                 return
 
             if path == "/api/pick":
