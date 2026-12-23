@@ -124,27 +124,43 @@ _TOKEN_PROBES: dict = {}
 _TOKEN_WRITE_LOCK = threading.Lock()
 
 
+#: Процесс проверки -- один на диспетчер: новая проверка ждёт конца прошлой, даже если ответ
+#: прошлой уже не нужен (токен за это время сменили).
+_TOKEN_RUN_LOCK = threading.Lock()
+
+
 class _TokenProbe:
     """Одна идущая проверка токена; ждать её могут несколько запросов."""
 
     def __init__(self) -> None:
         self.done = threading.Event()
         self.state = TOKEN_UNKNOWN
+        #: Когда запущен процесс (``time.monotonic``); ``None`` -- ещё в очереди.
+        self.started: Optional[float] = None
+        #: Токен записан после начала проверки: её ответ не годится никому.
+        self.stale = False
+
+
+def _drop_token_state_locked() -> None:
+    """Забыть ответы и обесценить идущие проверки. Вызывать под ``_TOKEN_CACHE_LOCK``."""
+    _TOKEN_CACHE.clear()
+    for probe in _TOKEN_PROBES.values():
+        probe.stale = True
+    _TOKEN_PROBES.clear()
 
 
 def invalidate_token_cache() -> None:
     """Сбросить кэш статуса токена (после создания/смены токена). Ответ уже идущей проверки
     в кэш не попадёт: он мог быть снят до смены."""
     with _TOKEN_CACHE_LOCK:
-        _TOKEN_CACHE.clear()
-        _TOKEN_PROBES.clear()
+        _drop_token_state_locked()
 
 
-def _token_state_from_cli(rc: int, out: str, err: str, ref: str) -> str:
+def _token_state_from_cli(rc: int, out: str, ref: str) -> str:
     """Ответ ``setup remote-token --status`` -> состояние токена.
 
     Код 1 CLI отдаёт и на «токена нет», и на отказ хранилища (в JSON есть ``error``), и на
-    собственное падение (JSON нет, есть stderr) -- «нет» только в первом случае."""
+    собственное падение (JSON нет) -- «нет» только в первом случае."""
     if rc == 0:
         return TOKEN_PRESENT
     if rc == 2:   # старый CLI не знает команду: прежняя проверка по хранилищу standkit
@@ -155,7 +171,7 @@ def _token_state_from_cli(rc: int, out: str, err: str, ref: str) -> str:
     try:
         data = json.loads(text[text.index("{"):text.rindex("}") + 1])
     except ValueError:
-        return TOKEN_UNKNOWN if (err or "").strip() else TOKEN_ABSENT
+        return TOKEN_UNKNOWN
     return TOKEN_UNKNOWN if isinstance(data, dict) and data.get("error") else TOKEN_ABSENT
 
 
@@ -379,6 +395,15 @@ class RemoteModeController:
         except OSError:
             pass
 
+    def _mark_absence_warned(self) -> bool:
+        """Отметить, что об отсутствии токена предупредили. Метки нет (токен успели создать) --
+        ничего не пишет и возвращает ``False``."""
+        with _TOKEN_CACHE_LOCK:
+            if self._read_absent_marker() is None:
+                return False
+            self._write_absent_marker(warned=True)
+            return True
+
     def _clear_absent_marker(self) -> None:
         try:
             self._absent_marker().unlink()
@@ -439,7 +464,9 @@ class RemoteModeController:
 
         Проверка -- один фоновый процесс на диспетчер; вызов ждёт её не дольше ``wait`` секунд и
         до ответа отдаёт прошлое известное состояние. ``fresh`` (перед запуском) верит кэшу
-        только в «есть»: пропажу токена ``serve-http`` заметит сам, а «нет» могло устареть."""
+        только в «есть»: пропажу токена ``serve-http`` заметит сам, а «нет» могло устареть.
+        По той же причине ``fresh`` не верит «нет» от проверки, начатой до его вызова: токен
+        могли создать (кнопкой или командой в терминале), пока она шла, -- проверяет заново."""
         ref = str(self.config.remote_token_ref or "").strip()
         if not ref:
             return TOKEN_ABSENT
@@ -449,47 +476,61 @@ class RemoteModeController:
         if not cli:
             return TOKEN_UNKNOWN
         key = (tuple(cli), ref)
-        probe = None
-        started = False
-        with _TOKEN_CACHE_LOCK:
-            hit = _TOKEN_CACHE.get(key)
-            if hit is not None and time.monotonic() - hit[0] < _TOKEN_TTL_S[hit[1]]:
-                if not fresh or hit[1] == TOKEN_PRESENT:
-                    return hit[1]
-            last = hit[1] if hit is not None and not fresh else TOKEN_CHECKING
-            # Пока токен создаётся, проверять нечего: лишний процесс только замедлит запись.
-            if fresh or not _TOKEN_WRITE_LOCK.locked():
-                probe = _TOKEN_PROBES.get(key)
-                if probe is None:
-                    probe = _TOKEN_PROBES[key] = _TokenProbe()
-                    started = True
-        if probe is None:
-            return last
-        if started:
-            threading.Thread(target=self._run_token_probe, args=(key, probe),
-                             name="remote-token-status", daemon=True).start()
-        if not probe.done.wait(wait):
-            return last
-        if probe.state == TOKEN_PRESENT:
-            self._clear_absent_marker()
-        elif probe.state == TOKEN_ABSENT and fresh:
-            self._write_absent_marker(warned=bool((self._read_absent_marker() or {}).get("warned")))
-        return probe.state
+        asked = time.monotonic()
+        while True:
+            probe = None
+            created = False
+            with _TOKEN_CACHE_LOCK:
+                hit = _TOKEN_CACHE.get(key)
+                if hit is not None and time.monotonic() - hit[0] < _TOKEN_TTL_S[hit[1]]:
+                    if not fresh or hit[1] == TOKEN_PRESENT:
+                        return hit[1]
+                last = hit[1] if hit is not None and not fresh else TOKEN_CHECKING
+                # Пока токен создаётся, проверять нечего: лишний процесс только замедлит запись.
+                if fresh or not _TOKEN_WRITE_LOCK.locked():
+                    probe = _TOKEN_PROBES.get(key)
+                    if probe is None:
+                        probe = _TOKEN_PROBES[key] = _TokenProbe()
+                        created = True
+            if probe is None:
+                return last
+            if created:
+                threading.Thread(target=self._run_token_probe, args=(key, probe),
+                                 name="remote-token-status", daemon=True).start()
+            if not probe.done.wait(max(0.0, asked + wait - time.monotonic())):
+                return last
+            with _TOKEN_CACHE_LOCK:
+                own = probe.started is not None and probe.started >= asked
+                if not probe.stale and (not fresh or own or probe.state == TOKEN_PRESENT):
+                    if fresh and probe.state == TOKEN_ABSENT:
+                        warned = bool((self._read_absent_marker() or {}).get("warned"))
+                        self._write_absent_marker(warned=warned)
+                    return probe.state
+            # Ответ чужой старой проверки не годится: следующий виток запускает свою.
 
     def _run_token_probe(self, key: tuple, probe: _TokenProbe) -> None:
         cli, ref = key
+        state = TOKEN_UNKNOWN
         try:
-            rc, out, err = self._cli_runner(
-                list(cli) + ["setup", "remote-token", "--status", "--ref", ref],
-                None, _TOKEN_CLI_TIMEOUT_S)
-            probe.state = _token_state_from_cli(rc, out, err, ref)
+            with _TOKEN_RUN_LOCK:
+                if probe.stale:   # обесценена, пока ждала очереди: процесс не нужен
+                    return
+                probe.started = time.monotonic()
+                rc, out, _err = self._cli_runner(
+                    list(cli) + ["setup", "remote-token", "--status", "--ref", ref],
+                    None, _TOKEN_CLI_TIMEOUT_S)
+            state = _token_state_from_cli(rc, out, ref)
         except Exception:  # noqa: BLE001 - сбой проверки = «узнать не удалось»
-            probe.state = TOKEN_UNKNOWN
+            state = TOKEN_UNKNOWN
         finally:
             with _TOKEN_CACHE_LOCK:
+                probe.state = state
                 if _TOKEN_PROBES.get(key) is probe:
                     del _TOKEN_PROBES[key]
-                    _TOKEN_CACHE[key] = (time.monotonic(), probe.state)
+                if not probe.stale:
+                    _TOKEN_CACHE[key] = (time.monotonic(), state)
+                    if state == TOKEN_PRESENT:   # даже если ответа уже никто не ждёт
+                        self._clear_absent_marker()
             probe.done.set()
 
     def token_present(self, *, fresh: bool = False) -> bool:
@@ -506,11 +547,13 @@ class RemoteModeController:
                 list(cli) + ["setup", "remote-token"] + argv_tail, env, _TOKEN_WRITE_CLI_TIMEOUT_S)
         finally:
             _TOKEN_WRITE_LOCK.release()
-        invalidate_token_cache()
-        self._clear_absent_marker()
-        if rc == 0:
-            with _TOKEN_CACHE_LOCK:
+        # Одним куском: идущая проверка не успеет вернуть «нет» и метку между шагами.
+        with _TOKEN_CACHE_LOCK:
+            _drop_token_state_locked()
+            self._clear_absent_marker()
+            if rc == 0:
                 _TOKEN_CACHE[(tuple(cli), ref)] = (time.monotonic(), TOKEN_PRESENT)
+        if rc == 0:
             return True, ""
         text = _cli_error_text(out, err)
         if rc == -1:
@@ -747,13 +790,12 @@ def autostart(config: HubConfig, **kwargs) -> Optional[str]:
             # ручной запуск удалённого режима, если токен появился.
             if marker.get("warned"):
                 return None
-            controller._write_absent_marker(warned=True)
+            controller._mark_absence_warned()
             return ("токен удалённого режима не задан — автозапуск пропущен "
                     "(задайте токен в настройках удалённого режима)")
         controller.start()
     except RemoteModeError as exc:
-        if controller._read_absent_marker() is not None:
-            controller._write_absent_marker(warned=True)   # это и есть единственный WARNING
+        controller._mark_absence_warned()   # это и есть единственный WARNING
         return str(exc)
     except Exception as exc:  # noqa: BLE001 - автозапуск не роняет диспетчер
         return f"{type(exc).__name__}: {exc}"
