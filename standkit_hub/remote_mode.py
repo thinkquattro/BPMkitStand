@@ -112,6 +112,8 @@ _TOKEN_CLI_TIMEOUT_S = 120.0
 #: действие человека по кнопке: убитый по таймауту процесс мог уже записать токен, поэтому ждём
 #: заведомо дольше холодного старта. Страница на это время показывает, что идёт работа.
 _TOKEN_WRITE_CLI_TIMEOUT_S = 180.0
+#: Тот же срок -- для записи секретов стендов (``standkit_hub.bpmkit_secrets``).
+WRITE_CLI_TIMEOUT_S = _TOKEN_WRITE_CLI_TIMEOUT_S
 #: Файл-метка «токена нет» в каталоге запуска: переживает перезапуск диспетчера, чтобы
 #: автозапуск не гонял холодный ``BPMkit.exe setup remote-token --status`` на каждом старте.
 _TOKEN_ABSENT_FILE_NAME = "remote-token-absent.json"
@@ -154,6 +156,19 @@ def invalidate_token_cache() -> None:
     в кэш не попадёт: он мог быть снят до смены."""
     with _TOKEN_CACHE_LOCK:
         _drop_token_state_locked()
+
+
+def remember_token_state(cli: list, ref: str, state: Optional[str]) -> None:
+    """Запомнить состояние секрета ``ref`` сразу после записи (``None`` -- исход неизвестен,
+    спросить заново). Ответ проверки, начатой до записи, обесценивается."""
+    key = (tuple(cli), ref)
+    with _TOKEN_CACHE_LOCK:
+        probe = _TOKEN_PROBES.pop(key, None)
+        if probe is not None:
+            probe.stale = True
+        _TOKEN_CACHE.pop(key, None)
+        if state is not None:
+            _TOKEN_CACHE[key] = (time.monotonic(), state)
 
 
 def _token_state_from_cli(rc: int, out: str, ref: str) -> str:
@@ -508,6 +523,10 @@ class RemoteModeController:
                     return probe.state
             # Ответ чужой старой проверки не годится: следующий виток запускает свою.
 
+    def _status_tail(self, ref: str) -> list:
+        """Команда CLI «есть ли секрет»: rc 0 -- есть, 1 -- нет (JSON)."""
+        return ["setup", "remote-token", "--status", "--ref", ref]
+
     def _run_token_probe(self, key: tuple, probe: _TokenProbe) -> None:
         cli, ref = key
         state = TOKEN_UNKNOWN
@@ -517,7 +536,7 @@ class RemoteModeController:
                     return
                 probe.started = time.monotonic()
                 rc, out, _err = self._cli_runner(
-                    list(cli) + ["setup", "remote-token", "--status", "--ref", ref],
+                    list(cli) + self._status_tail(ref),
                     None, _TOKEN_CLI_TIMEOUT_S)
             state = _token_state_from_cli(rc, out, ref)
         except Exception:  # noqa: BLE001 - сбой проверки = «узнать не удалось»
@@ -529,7 +548,8 @@ class RemoteModeController:
                     del _TOKEN_PROBES[key]
                 if not probe.stale:
                     _TOKEN_CACHE[key] = (time.monotonic(), state)
-                    if state == TOKEN_PRESENT:   # даже если ответа уже никто не ждёт
+                    # даже если ответа уже никто не ждёт; метка другого ref не наша
+                    if state == TOKEN_PRESENT and self._read_absent_marker() is not None:
                         self._clear_absent_marker()
             probe.done.set()
 

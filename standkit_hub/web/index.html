@@ -297,6 +297,10 @@
             Имя стенда не меняется. Пустое поле очищает значение в реестре; поля,
             которых в форме нет (администратор, дистрибутив), остаются как были.
           </div>
+          <div id="register-legacy-secrets" class="modal-note-plain" hidden>
+            Секреты стенда лежат в старом хранилище диспетчера.
+            <button type="button" class="linklike" id="register-migrate-btn">Перенести в BPMkit</button>
+          </div>
 
           <!-- публичный адрес маршрута этажа пользователя BPMkit Server: при
                сохранении диспетчер проверяет GET <адрес>/healthz и предупреждает,
@@ -357,7 +361,11 @@
                 <input type="text" name="admin_user" autocomplete="off" placeholder="Supervisor" />
               </label>
               <label>Секрет пароля (secret_ref_admin)
-                <input type="text" name="secret_ref_admin" autocomplete="off" placeholder="standkit:имя:admin" />
+                <span class="secret-row">
+                  <input type="text" name="secret_ref_admin" autocomplete="off" placeholder="standkit:имя:admin" data-stand-ref="admin" />
+                  <button type="button" class="secondary" data-stand-secret="admin">Задать…</button>
+                  <span class="secret-status" data-stand-secret-status="admin" role="status"></span>
+                </span>
               </label>
             </div>
             <label class="checkbox-label">
@@ -543,7 +551,11 @@
               <input type="text" name="db_user" autocomplete="off" />
             </label>
             <label>Секрет пароля БД (secret_ref_db)
-              <input type="text" name="secret_ref_db" autocomplete="off" placeholder="standkit:имя:db" />
+              <span class="secret-row">
+                <input type="text" name="secret_ref_db" autocomplete="off" placeholder="standkit:имя:db" data-stand-ref="db" />
+                <button type="button" class="secondary" data-stand-secret="db">Задать…</button>
+                <span class="secret-status" data-stand-secret-status="db" role="status"></span>
+              </span>
             </label>
           </div>
           <!-- Пароль в форму не вводится и не показывается. Если он найден в
