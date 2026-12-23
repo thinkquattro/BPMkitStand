@@ -37,7 +37,8 @@ CSV_RAN = ('"DESKTOP-1","\\BPMkit Remote MCP (serve-http)","N/A","Выполня
 @pytest.fixture(autouse=True)
 def _no_real_cli(monkeypatch):
     rm.invalidate_token_cache()
-    monkeypatch.setattr(rm, "default_cli_runner", lambda argv, env=None, timeout=None: (1, "", ""))
+    monkeypatch.setattr(rm, "default_cli_runner",
+                        lambda argv, env=None, timeout=None: (1, '{"ok": false, "present": false}', ""))
     monkeypatch.setattr(lt, "default_runner", lambda argv, timeout=None: (1, "", "ERROR: not found"))
     yield
     rm.invalidate_token_cache()
@@ -220,7 +221,7 @@ def test_api_logon_task_auth_and_roundtrip(tmp_path, monkeypatch):
     monkeypatch.setattr(lt.sys, "platform", "win32")
     monkeypatch.setattr(lt, "current_user_id", lambda: USER)
     monkeypatch.setattr(RemoteModeController, "_cli_or_none", lambda self: CLI)
-    monkeypatch.setattr(RemoteModeController, "token_present", lambda self, fresh=False: True)
+    monkeypatch.setattr(RemoteModeController, "token_state", lambda self, **kw: "present")
     base_url, token, *_ = _start_hub(tmp_path)
     status, _b, _ = _request(base_url, "/api/remote/logon-task")
     assert status in (401, 403)

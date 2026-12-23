@@ -185,10 +185,12 @@ def logs_unavailable_reason(stand: Stand, source: str = DEFAULT_LOG_SOURCE) -> s
     Путь берётся из ``raw_logs_path`` (стиль разделителей — как в записи
     стенда). Как и она, бросает ``ValueError`` на неизвестный ``source``.
     """
+    if stand.transport == Transport.SERVER and source == "stand":
+        return "стенд BPMkit Server: логи стенда на сервере, с этой машины недоступны"
     raw = raw_logs_path(stand, source)
     if not raw:
         return "путь не задан"
-    if stand.transport == Transport.AGENT:
+    if stand.effective_transport == Transport.AGENT:
         return f"каталог логов живёт на хосте стенда; хаб проверяет его локально и потому не видит — {raw}"
     base = _scan_base(stand, source)
     if base and scan_denied(base):

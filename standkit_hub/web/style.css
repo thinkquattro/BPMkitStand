@@ -2921,6 +2921,17 @@ button.help-menu-item {
   line-height: 1.5;
 }
 
+/* «Подробнее»: причина и путь к журналу — по раскрытию, не в самой плашке. */
+.upd-more {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.upd-more summary {
+  cursor: pointer;
+  color: var(--bpmkit-primary);
+}
+
 .upd-restart[hidden] {
   display: none;
 }

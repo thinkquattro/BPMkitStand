@@ -281,7 +281,7 @@ class TestGap1045McpRow:
     def test_stage_error_shows_reason_and_retry(self, tmp_path):
         r = _run_mcp_row_node(tmp_path)["stage_error"]["view"]
         assert r["stageState"] == "error" and r["stageLabel"] == "Повторить"
-        assert "read operation timed out" in r["detail"]
+        assert "read operation timed out" in r["hint"]  # причина -- в подсказке
 
     @pytest.mark.skipif(NODE is None, reason="node недоступен в этой среде")
     def test_staged_shows_enabled_install_without_rollback(self, tmp_path):

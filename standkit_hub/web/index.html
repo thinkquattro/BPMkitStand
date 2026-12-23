@@ -242,6 +242,7 @@
       <div class="modal-body">
         <p id="install-overlay-text">Идёт установка обновления. Страница переподключится сама.</p>
         <p class="modal-note" id="install-overlay-hint" hidden></p>
+        <details class="upd-more" id="install-overlay-more" hidden><summary>Подробнее</summary><p id="install-overlay-more-text"></p></details>
       </div>
       <div class="modal-footer" id="install-overlay-footer" hidden>
         <button id="install-overlay-action-btn" type="button" hidden>Продолжить</button>
@@ -300,7 +301,7 @@
           <!-- публичный адрес маршрута этажа пользователя BPMkit Server: при
                сохранении диспетчер проверяет GET <адрес>/healthz и предупреждает,
                если адрес недоступен (запись всё равно сохраняется). -->
-          <label>Публичный адрес маршрута этажа пользователя (public_url)
+          <label class="register-local" data-hide-when-transport="server">Публичный адрес маршрута этажа пользователя (public_url)
             <input type="text" name="public_url" placeholder="https://bpmkit.example.ru/u/имя-стенда" autocomplete="off" />
             <small class="field-hint">
               Адрес, по которому пользователи чата открывают маршрут этого стенда на BPMkit
@@ -321,10 +322,11 @@
                 <!-- удалённый стенд, к которому есть только веб-адрес
                      и учётка. Процессом такого стенда управлять нечем. -->
                 <option value="http">http — удалённый, без агента</option>
+                <option value="server">BPMkit Server — стенд на сервере</option>
               </select>
             </label>
             <!-- у удалённого (http) стенда хостинга «здесь» нет — поле скрыто. -->
-            <label class="register-local" data-hide-when-transport="http">Хостинг
+            <label class="register-local" data-hide-when-transport="http server">Хостинг
               <select name="host_kind">
                 <option value="kestrel" selected>kestrel</option>
                 <option value="iis">iis</option>
@@ -364,6 +366,31 @@
             </label>
           </div>
 
+          <div class="register-conditional" data-when-transport="server" hidden>
+            <p class="field-hint">
+              Стенд, с которым работает BPMkit Server. Секреты самого стенда хранит сервер;
+              здесь только адрес, имя стенда и токен разработчика. Запуск, остановка и
+              Redis с этой машины недоступны.
+            </p>
+            <label>Адрес сервера (server_url)
+              <input type="text" name="server_url" placeholder="https://bpmkit.example.com" autocomplete="off" />
+            </label>
+            <label>Имя стенда на сервере (server_stand)
+              <input type="text" name="server_stand" autocomplete="off" />
+            </label>
+            <label>Ссылка на токен (server_secret_ref)
+              <input type="text" name="server_secret_ref" autocomplete="off" placeholder="подставится сам" />
+              <small class="field-hint">Пусто — диспетчер составит ссылку по имени стенда.</small>
+            </label>
+            <label>Токен разработчика
+              <input type="password" name="server_token" autocomplete="new-password" />
+              <small class="field-hint">
+                Токен выдаёт администратор сервера. Сохраняется в хранилище секретов BPMkit,
+                в реестр не пишется. Пусто — ранее сохранённый не меняется.
+              </small>
+            </label>
+          </div>
+
           <div class="register-conditional" data-when-transport="agent" hidden>
             <label>Agent URL
               <input type="text" name="agent_url" placeholder="https://host:8765" />
@@ -394,7 +421,7 @@
             </small>
           </div>
 
-          <div class="register-local" data-hide-when-transport="http">
+          <div class="register-local" data-hide-when-transport="http server">
           <label>Каталог стенда (stand_dir)
             <span class="path-row">
               <input type="text" name="stand_dir" />
@@ -529,7 +556,7 @@
             </label>
           </div>
           </div>
-          <div class="register-local" data-hide-when-transport="http">
+          <div class="register-local" data-hide-when-transport="http server">
           <input type="hidden" name="engine" />
           <div class="field-hint" id="register-engine-row" hidden>
             Движок: <b id="register-engine-text"></b>
@@ -603,6 +630,7 @@
       </div>
       <div class="modal-body">
         <p id="confirm-modal-text"></p>
+        <details class="upd-more" id="confirm-modal-more" hidden><summary>Подробнее</summary><p id="confirm-modal-more-text"></p></details>
       </div>
       <div class="modal-footer">
         <button id="confirm-modal-cancel-btn" type="button" class="secondary">Отмена</button>
@@ -1493,12 +1521,20 @@
           <button type="button" class="secondary" id="upd-elevation-restart-btn">Перезапустить с правами администратора</button>
         </div>
 
+        <!-- лицензия сохранена, но не принимается — те же каналы (только
+             чтение, кнопки выключены) и причина блокировки; app.js::applyUpdatesEditionView. -->
+        <div class="upd-elevation" id="upd-locked-banner" hidden>
+          <span id="upd-locked-reason"></span>
+          <button type="button" class="secondary" data-open-license>Открыть лицензию</button>
+        </div>
+
         <!-- исход помощника самообновления диспетчера — причина с путём к журналу и
              «Обновить установщиком» вместо вечного «Диспетчер обновляется…» (показ —
              app.js::renderHubRow). Вне строк редакций: отказ виден и тогда, когда
              сводка лицензии ещё не пришла и окно в свободном виде. -->
         <div class="upd-restart upd-hub-fail" id="upd-hub-selfupdate-fail" hidden>
           <strong id="upd-hub-selfupdate-fail-title">Обновление диспетчера не удалось.</strong> <span id="upd-hub-selfupdate-fail-text"></span>
+          <details class="upd-more"><summary>Подробнее</summary><span id="upd-hub-selfupdate-fail-more"></span></details>
           <button type="button" class="secondary" id="upd-hub-installer-btn" data-companion-action="stage_installer" hidden>Обновить установщиком</button>
         </div>
 
@@ -1545,12 +1581,12 @@
               <div class="upd-meta" id="upd-installer-preview" hidden></div>
               <div class="upd-detail" id="upd-installer-detail" hidden></div>
               <div class="upd-restart" id="upd-restart-note" hidden>
-                <strong id="upd-restart-title">Работает старая версия MCP</strong><span id="upd-restart-detail">: перезапустите хост, в котором он работает, или нажмите «Перезапустить MCP» в настройках.</span> <button type="button" class="link-btn" data-open-pane="mcp">Открыть «MCP-сервер»</button>
+                <strong id="upd-restart-title">MCP устарел</strong><span id="upd-restart-detail">: перезапустите ИИ-хост.</span> <button type="button" class="link-btn" data-open-pane="mcp">Открыть «MCP-сервер»</button>
               </div>
               <!-- Вторая строка: подсказка о перезапуске. «Что нового» — кнопкой у версии
                    (правка владельца 02.10.2026), содержимое — модалка #whatsnew-overlay. -->
               <div class="upd-sub" id="upd-mcp-sub" hidden>
-                <span id="upd-mcp-restart-hint" hidden>после установки перезапустите ИИ-хост, если MCP в нём работает</span>
+                <span id="upd-mcp-restart-hint" hidden title="Если MCP работает в этом хосте">после установки перезапустите ИИ-хост</span>
               </div>
             </div>
             <div class="upd-status">
@@ -1593,8 +1629,8 @@
               <!-- exe-сборка (установщик BPMkit) — pip не показывается вовсе;
                    когда каналу ставить нечего — эта подсказка. -->
               <div class="upd-sub upd-sub-inline" id="upd-hub-installer-note" hidden>Обновление — установщиком BPMkit</div>
-              <div class="upd-restart" id="upd-hub-wait-note" hidden>
-                <strong>Диспетчер обновляется…</strong><span> сейчас он завершится и перезапустится новой версией — окно обновится само.</span>
+              <div class="upd-restart" id="upd-hub-wait-note" hidden title="Сейчас диспетчер завершится и перезапустится новой версией">
+                <strong>Диспетчер обновляется…</strong><span> окно обновится само.</span>
               </div>
             </div>
             <div class="upd-status">

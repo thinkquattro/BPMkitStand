@@ -23,6 +23,7 @@ UI-тесты — статические (читают web/ и проверяю�
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -110,8 +111,8 @@ const sleep = async (ms) => {{ now += ms; }};
 const sessionStorage = {{ setItem() {{}} }};
 const window = {{ location: {{ reload() {{ reloads += 1; }} }} }};
 const probeHubByCookie = async () => current.probe;
-const showInstallOverlay = (text, hint, closable, label, handler) => {{
-  overlay = {{ text, hint, label: label || "", handler }}; }};
+const showInstallOverlay = (text, hint, closable, label, handler, details) => {{
+  overlay = {{ text, hint, label: label || "", handler, details: details || "" }}; }};
 const fetch = async (url, opts) => {{
   tickets.push(url + " " + opts.headers["X-Standkit-Update-Ticket"]);
   return {{ ok: !!current.outcome, json: async () => current.outcome }}; }};
@@ -122,7 +123,7 @@ const fetch = async (url, opts) => {{
     now = 0; current = c; reloads = 0; tickets = [];
     await waitForHubRestart({{ log: "C:\\\\hub_self_update.log", outcome_ticket: "T" }});
     out[name] = {{ text: overlay.text, hint: overlay.hint, label: overlay.label, reloads, now,
-                  ticket: tickets[0] || "" }};
+                  details: overlay.details, ticket: tickets[0] || "" }};
     if (name === "failed") {{ await overlay.handler(); out.failed_click = overlay.hint; }}
   }}
   console.log(JSON.stringify(out));
@@ -136,7 +137,7 @@ const fetch = async (url, opts) => {{
     r = json.loads(proc.stdout)
 
     assert r["failed"]["text"] == "Обновление диспетчера не удалось."
-    assert "файл занят" in r["failed"]["hint"] and "hub_self_update.log" in r["failed"]["hint"]
+    assert "файл занят" in r["failed"]["details"] and "hub_self_update.log" in r["failed"]["details"]
     assert r["failed"]["label"] == "Обновить установщиком"
     assert r["failed"]["ticket"] == "/api/hub/self-update-outcome T"
     assert r["failed"]["now"] < 120000
@@ -146,7 +147,7 @@ const fetch = async (url, opts) => {{
     for name in ("pending", "no_endpoint", "down"):
         assert "обновлён и" not in r[name]["text"], name
         assert "не удалось" in r[name]["text"] or "неизвестно" in r[name]["text"], name
-        assert "hub_self_update.log" in r[name]["hint"], name
+        assert "hub_self_update.log" in r[name]["details"], name
         assert r[name]["label"] == "Проверить", name
     assert r["session"]["reloads"] == 1
 
@@ -536,3 +537,69 @@ def test_install_needs_admin_follows_install_dir_write_access(tmp_path, monkeypa
     assert server._install_needs_admin() is True
     monkeypatch.setattr(server._installed_exe, "install_dirs", lambda: [])
     assert server._install_needs_admin() is False
+
+
+# ======================================================================================
+# Плашка окна «Обновления» — «что случилось — что нажать», подробности по запросу
+# ======================================================================================
+NOTE_LIMIT = 140  # две строки; узкая колонка строки канала — вдвое короче
+
+
+def test_update_notes_in_markup_and_literals_fit_two_lines():
+    """Тексты плашек из разметки и постоянные тексты из app.js не длиннее лимита."""
+    html = _read("index.html")
+    window = html[html.index('id="updates-overlay"'):html.index('id="updates-footer-note"') + 200]
+    window = re.sub(r"<!--.*?-->|<svg.*?</svg>|<details.*?</details>|<button.*?</button>",
+                    " ", window, flags=re.S)
+    texts = [re.sub(r"<[^>]+>", "", " ".join(t.split())).strip()
+             for t in re.split(r"</?(?:div|p|select|option)\b[^>]*>", window)]
+    assert max(map(len, texts)) <= NOTE_LIMIT, max(texts, key=len)
+
+    js = _read_js()
+    long = []
+    for name in ("describeAutoEvent", "mcpUpdateView", "renderInstallerRow", "renderMcpRow",
+                 "renderHubRow", "renderSelfVersionRow", "waitForInstallerRestart",
+                 "waitForHubRestart", "showHubUpdateFailed", "patternsIndexReason"):
+        body = re.sub(r"^\s*//.*$", "", _extract_function(js, name), flags=re.M)
+        # подсказки (title, hint, details) длиной не ограничены
+        body = re.sub(r"(?:\.title|Hint|\.hint|[dD]etails)\s*=[^;]*;", "", body)
+        for quoted, templated in re.findall(r'"([^"\n]*)"|`([^`]*)`', body):
+            text = re.sub(r"\$\{[^}]*\}", "1.5.123", quoted or templated)
+            if len(text) > NOTE_LIMIT and re.search("[а-яё]", text):
+                long.append((name, text))
+    assert long == []
+
+
+@pytest.mark.skipif(NODE_BIN is None, reason="node недоступен в этой среде")
+def test_long_reasons_go_to_hint_or_more_via_node(tmp_path):
+    """Причина отказа и путь к журналу — в подсказке/«Подробнее», не в плашке."""
+    import subprocess
+    js = _read_js()
+    names = ("releasesBlock", "installerBlock", "parseVersion", "compareVersions",
+             "isNewerVersion", "pendingInstaller", "formatMegabytes", "mcpUpdateView",
+             "setNote", "autoEventNextStep", "describeAutoEvent")
+    reason = ("причина " * 40).strip()
+    script = "\n".join([*(_extract_function(js, n) for n in names),
+        "const NOTE_LIMIT = 140;",
+        f"const reason = {json.dumps(reason)};",
+        "const view = mcpUpdateView({state: {releases: {known_latest: '2.0.0', status: 'error',",
+        "  current_version: '1.0.0', update_available: true, detail: reason}}});",
+        "const node = {}; setNote(node, reason);",
+        "const next = (kind, rel) => describeAutoEvent({kind, from: '1.0.0', to: '2.0.0'}, '1.0.0',",
+        "  autoEventNextStep({state: {releases: rel}}, {kind, from: '1.0.0'}));",
+        "console.log(JSON.stringify([view.detail, view.hint, node.textContent, node.title,",
+        "  [next('install_failed', {update_available: true}), next('rolled_back', {bad_versions: ['1.0.0']}),",
+        "   next('rolled_back', {})]]));"])
+    path = tmp_path / "notes.js"
+    path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([NODE_BIN, str(path)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    detail, hint, shown, title, events = json.loads(proc.stdout)
+    # неудачная автоматика говорит, что нажать, -- по кнопкам, которые сейчас есть
+    assert [e.split("— ")[1] for e in events] == [
+        "нажмите «Скачать»", "для повтора нажмите «Разрешить снова»",
+        "нажмите «Проверить обновления»"]
+    assert len(detail) <= 80 and "Повторить" in detail and hint == reason
+    assert len(shown) <= NOTE_LIMIT and title == reason
+    assert 'id="upd-hub-selfupdate-fail-more"' in _read("index.html")
