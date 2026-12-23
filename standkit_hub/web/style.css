@@ -2233,6 +2233,19 @@ button.help-menu-item {
   font-size: 14px;
 }
 
+#data-mode-columns {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--bpmkit-border);
+  border-radius: 6px;
+  background: var(--bpmkit-panel-bg);
+  color: inherit;
+  font: 13px/1.5 ui-monospace, Consolas, monospace;
+}
+
 .pane-lead {
   margin: 0 0 14px;
   font-size: 13px;
