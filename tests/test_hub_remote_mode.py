@@ -36,7 +36,8 @@ def _never_run_real_cli(monkeypatch):
     """Статус токена спрашивает CLI BPMkit. Набор не запускает настоящий процесс:
     по умолчанию «токена нет» (rc=1); тесты хранилища подставляют свой двойник."""
     rm.invalidate_token_cache()
-    monkeypatch.setattr(rm, "default_cli_runner", lambda argv, env=None, timeout=None: (1, "", ""))
+    monkeypatch.setattr(rm, "default_cli_runner",
+                        lambda argv, env=None, timeout=None: (1, '{"ok": false, "present": false}', ""))
     yield
     rm.invalidate_token_cache()
 HEALTH = {"ok": True, "version": "1.2.16", "profile": "default", "tools": 40,
@@ -785,7 +786,7 @@ def test_autostart_without_token_caches_negative_answer_and_warns_once(tmp_path)
 
     def runner(argv, env=None, timeout=0):
         calls.append(argv)
-        return 1, "", ""
+        return 1, '{"ok": false, "present": false}', ""
 
     kw = dict(cli_resolver=lambda: CLI, cli_runner=runner, probe=lambda h, p: None)
     first = rm.autostart(cfg, **kw)
@@ -803,7 +804,7 @@ def test_token_generation_invalidates_negative_autostart_cache(tmp_path):
     state = {"rc": 1}
 
     def runner(argv, env=None, timeout=0):
-        return (0, "", "") if "--generate" in argv else (state["rc"], "", "")
+        return (0, "", "") if "--generate" in argv else (state["rc"], '{"present": false}', "")
 
     kw = dict(cli_resolver=lambda: CLI, cli_runner=runner, spawn=w.spawn,
               alive=lambda p: p in w.alive_pids, probe=lambda h, p: w.health,
@@ -846,6 +847,7 @@ class TestSlowCliIsNotMissingToken:
     @pytest.mark.parametrize("answer", [
         (-1, "", "BPMkit.exe не ответил за 120 с"),
         (1, "", "Traceback: MemoryError"),
+        (1, "", ""),                                        # упал молча: это не «токена нет»
         (1, json.dumps({"ok": False, "error": "хранилище секретов не читается"}), ""),
     ])
     def test_unanswered_check_starts_server_instead_of_claiming_no_token(
@@ -871,6 +873,76 @@ class TestSlowCliIsNotMissingToken:
         assert c.status()["token_present"] is True
         release.set()
         assert c.status()["token_present"] is True
+
+    @pytest.mark.parametrize("created_by", ["button", "terminal"])
+    def test_start_ignores_absence_seen_before_token_was_created(
+            self, tmp_path, fresh_token_cache, created_by):
+        """«Запустить» застало проверку, начатую до создания токена: её «нет» не ответ, метка
+        «токена нет» не остаётся, автозапуск не пропускается."""
+        import threading
+        store, statuses = set(), []
+        entered, release, joined = threading.Event(), threading.Event(), threading.Event()
+
+        def runner(argv, env=None, timeout=None):
+            if "--status" not in argv:
+                store.add("token")
+                return 0, "{}", ""
+            statuses.append(argv)
+            present = bool(store)                           # снимок -- на начало процесса
+            if len(statuses) == 1:
+                entered.set()
+                release.wait(10)
+            return (0 if present else 1), json.dumps({"ok": present, "present": present}), ""
+        w, c = _ctl(tmp_path, runner, remote_autostart=True)
+        assert c.token_state(wait=0.01) == "checking" and entered.wait(5)
+        out = {}
+
+        def start():
+            joined.set()
+            try:
+                out["result"] = c.start()
+            except RemoteModeError as exc:
+                out["error"] = str(exc)
+        if created_by == "terminal":
+            store.add("token")
+        t = threading.Thread(target=start)
+        t.start()
+        assert joined.wait(5)
+        t.join(0.3)                                         # «Запустить» уже ждёт старую проверку
+        if created_by == "button":
+            assert c.generate_token()[0] is True
+        release.set()
+        t.join(10)
+        assert "error" not in out and out["result"].healthy is True
+        assert c._read_absent_marker() is None
+        assert c.token_state() == "present"
+
+    def test_only_one_check_process_even_after_failed_generation(self, tmp_path, fresh_token_cache):
+        """Создание токена не удалось, пока шла проверка: новая ждёт конца старой."""
+        import threading
+        lock, release, entered = threading.Lock(), threading.Event(), threading.Event()
+        seen = {"now": 0, "max": 0, "total": 0}
+
+        def runner(argv, env=None, timeout=None):
+            if "--generate" in argv:
+                return -1, "", "BPMkit.exe не ответил за 180 с"
+            with lock:
+                seen["now"] += 1
+                seen["total"] += 1
+                seen["max"] = max(seen["max"], seen["now"])
+            entered.set()
+            release.wait(10)
+            with lock:
+                seen["now"] -= 1
+            return 0, "{}", ""
+        _w, c = _ctl(tmp_path, runner)
+        assert c.token_state(wait=0.01) == "checking" and entered.wait(5)
+        assert c.generate_token()[0] is False
+        assert c.token_state(wait=0.2) == "checking"        # новая проверка стоит в очереди
+        assert seen["total"] == 1
+        release.set()
+        assert c.token_state(wait=10) == "present"
+        assert seen["max"] == 1 and seen["total"] == 2
 
     def test_second_generation_waits_for_the_first(self, tmp_path, fresh_token_cache):
         _w, c = _ctl(tmp_path, _FakeBpmkitCli())

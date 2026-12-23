@@ -179,7 +179,8 @@ def _never_run_real_bpmkit_cli(monkeypatch):
     """Статус токена удалённого режима спрашивает BPMkit.exe -- в тестах реальный CLI не запускаем."""
     import standkit_hub.remote_mode as _rm
 
-    monkeypatch.setattr(_rm, "default_cli_runner", lambda argv, env=None, timeout=None: (1, "", ""))
+    monkeypatch.setattr(_rm, "default_cli_runner",
+                        lambda argv, env=None, timeout=None: (1, '{"ok": false, "present": false}', ""))
     yield
 
 

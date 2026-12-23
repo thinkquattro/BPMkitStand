@@ -37,7 +37,8 @@ CSV_RAN = ('"DESKTOP-1","\\BPMkit Remote MCP (serve-http)","N/A","Выполня
 @pytest.fixture(autouse=True)
 def _no_real_cli(monkeypatch):
     rm.invalidate_token_cache()
-    monkeypatch.setattr(rm, "default_cli_runner", lambda argv, env=None, timeout=None: (1, "", ""))
+    monkeypatch.setattr(rm, "default_cli_runner",
+                        lambda argv, env=None, timeout=None: (1, '{"ok": false, "present": false}', ""))
     monkeypatch.setattr(lt, "default_runner", lambda argv, timeout=None: (1, "", "ERROR: not found"))
     yield
     rm.invalidate_token_cache()
