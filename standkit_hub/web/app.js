@@ -386,6 +386,8 @@
   // сходится. Значения проставляются textContent (см. шапку index.html).
 
   let hubVersion = "";
+  // Пространство имён ссылок на секреты стендов: с BPMkit -- его, без него -- своё.
+  let secretRefPrefix = "standkit:";
 
   async function loadVersionInfo() {
     const el = document.getElementById("about-version");
@@ -394,6 +396,10 @@
     try {
       const data = await apiGet("/api/version");
       hubVersion = data.version || "";
+      secretRefPrefix = data.secret_ref_prefix || secretRefPrefix;
+      document.querySelectorAll("[data-stand-ref]").forEach((input) => {
+        input.placeholder = `${secretRefPrefix}имя:${input.dataset.standRef}`;
+      });
       el.textContent = hubVersion ? `BPMkitStand ${hubVersion}` : "н/д";
       //: «Редакция: с каналом обновлений» — перевод внутреннего
       // edition=companion. Пользователь спрашивает не про редакцию, а про то,
@@ -570,6 +576,10 @@
     const result = document.getElementById("register-test-result");
     result.hidden = true;
     result.textContent = "";
+    document.getElementById("register-legacy-secrets").hidden = true;
+    document.querySelectorAll("[data-stand-secret-status]").forEach((el) => {
+      el.textContent = "";
+    });
   }
 
   function openRegisterModal() {
@@ -639,11 +649,67 @@
       form.elements.namedItem("has_db").checked = !!cfg.db_host;
     }
     updateRegisterConditionalFields();
-    registerState.hasDbSecret = !!(data && data.has_db_secret);
+    // «проверяется» и «узнать не удалось» -- не «секрета нет»: молча его не перезаписываем.
+    const dbState = (data && data.db_secret_state) || (data && data.has_db_secret ? "present" : "absent");
+    registerState.hasDbSecret = dbState !== "absent";
+    document.getElementById("register-legacy-secrets").hidden = !(data && data.legacy_secrets);
     if (data && data.has_db_secret) {
       document.getElementById("register-probe-status").textContent = "Секрет пароля БД в хранилище задан.";
     }
     overlay.hidden = false;
+  }
+
+  // --- секреты стенда в форме: «Задать…» и перенос из старого хранилища ---
+
+  /** Пароль уходит сразу в хранилище секретов; в форме и в реестре остаётся только ссылка. */
+  async function setStandSecret(form, btn) {
+    const kind = btn.dataset.standSecret;
+    const input = form.elements.namedItem(`secret_ref_${kind}`);
+    const statusEl = form.querySelector(`[data-stand-secret-status="${kind}"]`);
+    const name = form.elements.namedItem("name").value.trim();
+    const ref = input.value.trim() || (name ? `${secretRefPrefix}${name}:${kind}` : "");
+    if (!ref) {
+      showRegisterFormError("Сначала укажите имя стенда.");
+      return;
+    }
+    const value = window.prompt(`Значение секрета для '${ref}' (не будет отображено повторно):`);
+    if (value === null || value === "") return;
+    showRegisterFormError("");
+    btn.disabled = true;
+    paintSecretStatus(statusEl, "checking");
+    statusEl.textContent = "сохраняем…";
+    try {
+      await apiSend("POST", `/api/secret/${encodeURIComponent(ref)}`, { value });
+      input.value = ref;
+      if (kind === "db") registerState.hasDbSecret = true;
+      paintSecretStatus(statusEl, "present");
+    } catch (e) {
+      statusEl.textContent = "";
+      showRegisterFormError(describeApiError(e));
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function migrateStandSecrets(form) {
+    const btn = document.getElementById("register-migrate-btn");
+    const name = registerState.name;
+    if (!name) return;
+    btn.disabled = true;
+    showRegisterFormError("");
+    try {
+      const data = await apiSend("POST", `/api/stand/${encodeURIComponent(name)}/migrate-secrets`);
+      Object.keys(data.refs || {}).forEach((field) => setFormValue(form, field, data.refs[field]));
+      document.getElementById("register-legacy-secrets").hidden = true;
+      const kept = data.already_set || [];
+      toast(kept.length
+        ? `В BPMkit уже был секрет ${kept.join(", ")} — используется он`
+        : "Секреты перенесены в BPMkit");
+    } catch (e) {
+      showRegisterFormError(describeApiError(e));
+    } finally {
+      btn.disabled = false;
+    }
   }
 
   // --- движок исполнения (скрытое поле engine + строка-подсказка) ---
@@ -1157,6 +1223,10 @@
     document.getElementById("register-probe-btn").addEventListener("click", () => probeInstanceFolder(form));
     document.getElementById("register-test-btn").addEventListener("click", () => runRegisterTest(form));
     document.getElementById("register-engine-clear").addEventListener("click", () => setEngineField(null));
+    document.getElementById("register-migrate-btn").addEventListener("click", () => migrateStandSecrets(form));
+    form.querySelectorAll("[data-stand-secret]").forEach((btn) => {
+      btn.addEventListener("click", () => setStandSecret(form, btn));
+    });
     form.querySelectorAll("[data-register-pick]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const input = form.elements.namedItem(btn.dataset.registerPick);

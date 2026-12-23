@@ -185,6 +185,16 @@ def _never_run_real_bpmkit_cli(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _stand_secrets_stay_in_standkit(monkeypatch):
+    """На машине с установленным BPMkit.exe диспетчер хранит секреты стендов через него. В тестах
+    BPMkit «не найден», иначе прогон писал бы в настоящее хранилище; тест моста подставляет свой."""
+    import standkit_hub.bpmkit_secrets as _bs
+
+    monkeypatch.setattr(_bs, "resolve_cli", lambda config: None)
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _license_last_good_is_per_test():
     """Последняя удачная сводка лицензии (память + файл песочницы) не переезжает
     из теста в тест: иначе отказ CLI в одном тесте вернул бы «прежнюю» сводку другого."""

@@ -91,6 +91,7 @@ from standkit.registry import Registry, RegistryError, default_registry_path
 from standkit.secrets import SecretError, delete_secret, has_secret, set_secret
 from standkit.tempfiles import create_exclusive
 from standkit_hub import bpmkit_cookbook as _bpmkit_cookbook
+from standkit_hub import bpmkit_secrets as _bpmkit_secrets
 from standkit_hub import consent_api
 from standkit_hub import data_mode_api
 from standkit_hub import diag_api
@@ -105,7 +106,7 @@ from standkit_hub import stand_probe
 from standkit_hub import self_version as _self_version
 from standkit_hub.agent_control import AgentControlError, AgentController
 from standkit_hub.logon_task import LogonTaskController, LogonTaskError
-from standkit_hub.remote_mode import TOKEN_PRESENT, RemoteModeController, RemoteModeError
+from standkit_hub.remote_mode import TOKEN_ABSENT, TOKEN_PRESENT, RemoteModeController, RemoteModeError
 from standkit_hub import elevation as _elevation
 from standkit_hub import instance as _instance
 from standkit_hub.client import FederatedClient, RemoteCallError
@@ -157,7 +158,7 @@ DEFAULT_HUB_PORT = 8770
 HUB_IDENTITY_HEADER = "X-Standkit-Hub"
 
 _STAND_ACTION_RE = re.compile(
-    r"^/api/stand/(?P<name>[^/]+)/(?P<action>status|logs|start|stop|restart|adopt|state|redis-clear|probe)$"
+    r"^/api/stand/(?P<name>[^/]+)/(?P<action>status|logs|start|stop|restart|adopt|state|redis-clear|probe|migrate-secrets)$"
 )
 # Единственный оставшийся суб-путь "логов" — открытие папки логов в
 # проводнике ОС (POST). Просмотр отдельных файлов лога из UI убран (см.
@@ -2419,11 +2420,23 @@ def make_handler(
                     self._send_json(409, {"error": f"стенд '{name}' уже есть в реестре"})
                     return
 
+            bridge = self._secret_bridge(config)
+            if bridge is not None and not update and stand.transport != Transport.SERVER:
+                # Ссылку, под которой пароль будет искать агент, форма знать не обязана.
+                if stand.db_user and not stand.secret_ref_db:
+                    stand.secret_ref_db = _bpmkit_secrets.stand_ref("", name, "db")
+                if (stand.transport == Transport.HTTP and stand.admin_user
+                        and not stand.secret_ref_admin):
+                    stand.secret_ref_admin = _bpmkit_secrets.stand_ref("", name, "admin")
+
             secret_saved = False
             if from_config:
                 # Пароль БД идёт из конфига стенда прямо в хранилище секретов: через страницу и
                 # через ответ он не проходит. Ссылка по умолчанию — как в примерах реестра.
-                ref = stand.secret_ref_db or f"standkit:{name}:db"
+                if bridge is not None:
+                    ref = _bpmkit_secrets.stand_ref(stand.secret_ref_db, name, "db")
+                else:
+                    ref = stand.secret_ref_db or f"standkit:{name}:db"
                 if not _security.validate_secret_ref(ref):
                     self._send_json(400, {"error": "secret_ref_db: недопустимая ссылка на секрет",
                                           "fields": ["secret_ref_db"]})
@@ -2434,7 +2447,7 @@ def make_handler(
                                                    "задайте секрет вручную", "fields": []})
                     return
                 try:
-                    set_secret(ref, password)
+                    (bridge.set if bridge is not None else set_secret)(ref, password)
                 except SecretError as exc:
                     self._send_json(400, {"error": f"пароль не сохранён в хранилище секретов: {exc}",
                                           "fields": []})
@@ -2487,8 +2500,9 @@ def make_handler(
             «Изменить»: поля формы + ``engine`` + отметка ``has_db_secret`` (задан ли секрет
             пароля БД). Сами секреты не отдаются.
             """
+            config = _load_config(config_path)
             try:
-                registry = _load_registry(_load_config(config_path))
+                registry = _load_registry(config)
             except RegistryError as exc:
                 self._send_json(500, {"error": str(exc)})
                 return
@@ -2502,11 +2516,52 @@ def make_handler(
             if isinstance(engine, dict):
                 payload["engine"] = {k: engine[k] for k in _ENGINE_FIELDS if k in engine}
             ref = stand.secret_ref_db or ""
-            self._send_json(200, {
-                "name": name,
-                "config": payload,
-                "has_db_secret": bool(ref) and has_secret(ref),
-            })
+            bridge = self._secret_bridge(config)
+            result = {"name": name, "config": payload}
+            if bridge is None:
+                result["has_db_secret"] = bool(ref) and has_secret(ref)
+            else:
+                state = bridge.state(ref) if ref else TOKEN_ABSENT
+                result["has_db_secret"] = state == TOKEN_PRESENT
+                result["db_secret_state"] = state
+                result["legacy_secrets"] = any(
+                    _bpmkit_secrets.is_legacy(r) for r in (ref, stand.secret_ref_admin))
+            self._send_json(200, result)
+
+        def _api_stand_migrate_secrets(self, name: str) -> None:
+            """``POST /api/stand/<name>/migrate-secrets`` — «Перенести в BPMkit»: секреты прежних
+            ссылок ``standkit:*`` копирует CLI BPMkit, в реестре меняются ссылки. Старая копия
+            остаётся. Ответ — новые ссылки, значений нет."""
+            config = _load_config(config_path)
+            bridge = self._secret_bridge(config)
+            if bridge is None:
+                self._send_json(400, {"error": "BPMkit.exe на этой машине не найден — переносить некуда"})
+                return
+            try:
+                registry = _load_registry(config, fresh=True)
+                if name not in registry:
+                    self._send_json(404, {"error": f"стенд '{name}' не найден в реестре"})
+                    return
+                stand = registry.get(name)
+                refs, kept = {}, []
+                for field in ("secret_ref_db", "secret_ref_admin"):
+                    old = getattr(stand, field) or ""
+                    if _bpmkit_secrets.is_legacy(old):
+                        refs[field], moved = bridge.migrate(old)
+                        if not moved:
+                            kept.append(refs[field])
+                # CLI мог идти минуту: реестр перечитываем перед записью
+                registry = _load_registry(config, fresh=True)
+                stand = registry.get(name)
+                for field, ref in refs.items():
+                    setattr(stand, field, ref)
+                registry.update(stand)
+                registry.save()
+            except (SecretError, RegistryError) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            invalidate_caches()
+            self._send_json(200, {"ok": True, "name": name, "refs": refs, "already_set": kept})
 
         def _api_probe_folder(self) -> None:
             """``POST /api/stands/probe-folder {path}`` — «Заполнить из конфигов» (без паролей)."""
@@ -2525,7 +2580,9 @@ def make_handler(
             if forbidden:
                 self._send_json(400, {"error": f"поля {', '.join(forbidden)} не принимаются", "fields": forbidden})
                 return
-            self._send_json(200, stand_probe.test_connection(body))
+            bridge = self._secret_bridge(_load_config(config_path))
+            stored = None if bridge is None else (lambda ref: bridge.state(ref) == TOKEN_PRESENT)
+            self._send_json(200, stand_probe.test_connection(body, secret_stored=stored))
 
         def _api_fs_browse(self) -> None:
             """``POST /api/fs/browse {path}`` — подкаталоги для встроенного выбора папки (только с локальной машины)."""
@@ -2557,6 +2614,10 @@ def make_handler(
             described = companion_describe()
             if described.get("companion_version"):
                 payload["companion_version"] = described["companion_version"]
+            # пространство имён ссылок на секреты стендов: форма подставляет их сама
+            payload["secret_ref_prefix"] = (
+                _bpmkit_secrets.LEGACY_PREFIX if self._secret_bridge(_load_config(config_path)) is None
+                else _bpmkit_secrets.REF_PREFIX)
             self._send_json(200, payload)
 
         def _api_self_version(self, *, force: bool) -> None:
@@ -2711,7 +2772,29 @@ def make_handler(
                 state = remote.token_state()
                 self._send_json(200, {"ref": ref, "has_secret": state == TOKEN_PRESENT, "state": state})
                 return
+            bridge = self._secret_bridge(_load_config(config_path), ref)
+            if bridge is not None:
+                state = bridge.state(ref)
+                self._send_json(200, {"ref": ref, "has_secret": state == TOKEN_PRESENT, "state": state})
+                return
             self._send_json(200, {"ref": ref, "has_secret": has_secret(ref)})
+
+        def _secret_bridge(self, config: HubConfig, ref: str = "") -> "Optional[_bpmkit_secrets.SecretBridge]":
+            """Хранилище BPMkit, если секреты стендов держит оно, иначе ``None`` (свой keyring).
+            Токены агента standkit читает не BPMkit -- для их ссылок всегда ``None``."""
+            bridge = _bpmkit_secrets.SecretBridge(config)
+            if not bridge.active:
+                return None
+            if ref:
+                agent_refs = {config.token_ref, config.readonly_token_ref}
+                agent_refs.update(a.token_ref for a in config.agents)
+                try:
+                    agent_refs.update(s.agent_secret_ref for s in _load_registry(config).list())
+                except RegistryError:
+                    pass
+                if ref in agent_refs:
+                    return None
+            return bridge
 
         def _remote_token_controller(self, ref: str) -> "Optional[RemoteModeController]":
             """Контроллер удалённого режима, если ``ref`` -- ссылка на его токен (иначе ``None``)."""
@@ -2753,8 +2836,9 @@ def make_handler(
                     return
                 self._send_json(200, {"ok": True, "ref": ref})
                 return
+            bridge = self._secret_bridge(_load_config(config_path), ref)
             try:
-                set_secret(ref, value)
+                (bridge.set if bridge is not None else set_secret)(ref, value)
             except SecretError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
@@ -2769,8 +2853,9 @@ def make_handler(
                 # delete_secret(ref) убрал бы не тот токен и вернул бы ложное ok:true.
                 self._send_json(400, {"error": REMOTE_TOKEN_DELETE_REFUSAL})
                 return
+            bridge = self._secret_bridge(_load_config(config_path), ref)
             try:
-                delete_secret(ref)
+                (bridge.delete if bridge is not None else delete_secret)(ref)
             except SecretError as exc:
                 self._send_json(400, {"error": str(exc)})
                 return
@@ -4428,6 +4513,14 @@ def make_handler(
                     self._send_json(400, {"error": "invalid stand name"})
                     return
                 self._api_stand_probe(m.group("name"))
+                return
+            if m and m.group("action") == "migrate-secrets":
+                if not self._authorize_mutation():
+                    return
+                if not _security.validate_stand_name(m.group("name")):
+                    self._send_json(400, {"error": "invalid stand name"})
+                    return
+                self._api_stand_migrate_secrets(m.group("name"))
                 return
 
             self._send_unknown_api_route()
