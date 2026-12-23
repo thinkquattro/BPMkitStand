@@ -1521,6 +1521,13 @@
           <button type="button" class="secondary" id="upd-elevation-restart-btn">Перезапустить с правами администратора</button>
         </div>
 
+        <!-- лицензия сохранена, но не принимается — те же каналы (только
+             чтение, кнопки выключены) и причина блокировки; app.js::applyUpdatesEditionView. -->
+        <div class="upd-elevation" id="upd-locked-banner" hidden>
+          <span id="upd-locked-reason"></span>
+          <button type="button" class="secondary" data-open-license>Открыть лицензию</button>
+        </div>
+
         <!-- исход помощника самообновления диспетчера — причина с путём к журналу и
              «Обновить установщиком» вместо вечного «Диспетчер обновляется…» (показ —
              app.js::renderHubRow). Вне строк редакций: отказ виден и тогда, когда
