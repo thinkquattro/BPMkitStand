@@ -7488,6 +7488,111 @@
     if (overlay) bindOverlayDismiss(overlay, closeConsentPreview);
   }
 
+  // --- режим данных стенда (GET/POST /api/data-mode) ---
+  //
+  // Поле записи реестра: BPMkit читает его на каждом вызове инструмента. Форма перечитывается
+  // при открытии раздела и после сохранения, а не по таймеру — иначе опрос стирал бы набранное.
+
+  let lastDataMode = null;
+
+  function dataModeEntry() {
+    const name = byId("data-mode-stand").value;
+    return ((lastDataMode && lastDataMode.stands) || []).find((item) => item.name === name) || null;
+  }
+
+  function dataModeNote(entry) {
+    if (entry.on_server) {
+      return "Режим этого стенда задаёт администратор BPMkit Server в панели сервера.";
+    }
+    if (entry.broken) {
+      return "В реестре записано незнакомое значение режима — BPMkit считает его «Только структура».";
+    }
+    if (entry.mode === "masked" && !entry.mask_columns.length) {
+      return "Помеченных полей нет: данные уходят как в режиме «Полный».";
+    }
+    return "";
+  }
+
+  /** Поля формы по выбранному стенду. */
+  function renderDataModeEntry() {
+    const entry = dataModeEntry();
+    if (!entry) return;
+    byId("data-mode-mode").value = entry.mode;
+    byId("data-mode-columns").value = entry.mask_columns.join("\n");
+    ["data-mode-mode", "data-mode-columns", "data-mode-save-btn"].forEach((id) => {
+      byId(id).disabled = entry.on_server;
+    });
+    const note = dataModeNote(entry);
+    byId("data-mode-note").hidden = !note;
+    byId("data-mode-note").textContent = note;
+  }
+
+  function fillSelect(select, options, value) {
+    select.replaceChildren(...options.map(([optionValue, label]) => {
+      const option = document.createElement("option");
+      option.value = optionValue;
+      option.textContent = label;
+      return option;
+    }));
+    if (options.some(([optionValue]) => optionValue === value)) select.value = value;
+  }
+
+  function applyDataMode(info) {
+    const previous = byId("data-mode-stand").value;
+    lastDataMode = info;
+    const names = info.stands.map((item) => item.name);
+    byId("data-mode-empty").hidden = names.length > 0;
+    byId("data-mode-form").hidden = names.length === 0;
+    fillSelect(byId("data-mode-mode"), info.modes.map((item) => [item.value, item.label]), "full");
+    fillSelect(byId("data-mode-stand"), names.map((name) => [name, name]),
+      names.includes(previous) ? previous : info.default);
+    renderDataModeEntry();
+  }
+
+  async function refreshDataMode() {
+    try {
+      applyDataMode(await apiGet("/api/data-mode"));
+      byId("data-mode-error").textContent = "";
+    } catch (e) {
+      byId("data-mode-error").textContent = describeApiError(e);
+    }
+  }
+
+  async function saveDataMode() {
+    const button = byId("data-mode-save-btn");
+    const statusEl = byId("data-mode-status");
+    button.disabled = true;
+    statusEl.textContent = "Сохранение…";
+    byId("data-mode-error").textContent = "";
+    try {
+      const info = await apiSend("POST", "/api/data-mode", {
+        stand: byId("data-mode-stand").value,
+        mode: byId("data-mode-mode").value,
+        mask_columns: byId("data-mode-columns").value.split(/[\s,;]+/).filter(Boolean),
+      });
+      button.disabled = false;
+      applyDataMode(info);
+      statusEl.textContent = "Сохранено";
+    } catch (e) {
+      // Набранное остаётся в форме: отказ чаще всего про одно имя колонки.
+      button.disabled = false;
+      statusEl.textContent = "";
+      byId("data-mode-error").textContent = describeApiError(e);
+    }
+  }
+
+  function setupDataModeBlock() {
+    byId("data-mode-stand").addEventListener("change", () => {
+      byId("data-mode-status").textContent = "";
+      byId("data-mode-error").textContent = "";
+      renderDataModeEntry();
+    });
+    byId("data-mode-save-btn").addEventListener("click", saveDataMode);
+    document.querySelectorAll('[data-pane="consent"]').forEach((el) => {
+      if (el.tagName === "BUTTON") el.addEventListener("click", refreshDataMode);
+    });
+  }
+
   // --- нативный выбор файла/каталога (POST /api/pick) ---
   //
   // Браузерный <input type="file"> отдаёт содержимое файла, но не путь, а полям
@@ -8095,6 +8200,7 @@
     setupLicensePane();
     setupDiagBundle();
     setupConsentPane();
+    setupDataModeBlock();
     setupPickButtons();
     setupSettingsForm();
     setupStatePanel();
@@ -8131,6 +8237,7 @@
     // Согласия — раздел независимый от лицензии (виден и без неё). Интервал —
     // CONSENT_POLL_MS, согласованный с TTL кэша сводки на хабе (60 с).
     refreshConsent();
+    refreshDataMode();
     setInterval(refreshConsent, CONSENT_POLL_MS);
     refreshElevation();
     loadSettings().catch((e) => {
