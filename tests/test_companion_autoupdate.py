@@ -1679,6 +1679,52 @@ class TestConcurrentAutoUpdateAndVerification:
         assert auto_at_launch["expected_sha256"] == _sha(NEW_EXE)
         assert state.releases["last_auto_event"]["repair"] is True
 
+    def test_repair_launches_real_installer_when_manifest_is_already_new(
+            self, env, monkeypatch, tmp_path):
+        """Обрыв после manifest.json и exe: подготовка и запуск — настоящие. Установщик той
+        же версии запускается (не `nothing_staged`), между проходами не снимается и второй
+        раз не качается; ремонт удался — снимается."""
+        state, ctx, binary, _m = env
+        _pending(state, binary)
+        (binary.parent.parent / "manifest.json").write_text(
+            json.dumps({"version": "1.3.20"}), encoding="utf-8")
+        binary.write_bytes(NEW_EXE)
+        log = tmp_path / "installer_setup.log"
+        log.write_bytes(b"2026-10-24 13:01:21.600   BPMKIT_PARTIAL: aborted_mid_copy\r\n")
+        _launched_finished(state, log)
+        assert autoupdate.reconcile_pending(state, now=NOW)["kind"] == "install_partial"
+        blob = _blob("1.3.20")
+        filename = "bpmkit-setup-1.3.20.exe"
+        client = FakeClient(_installer_meta("1.3.20", blob, filename=filename), blob,
+                            sidecar=_installer_sidecar(filename, blob))
+        launches = []
+
+        def busy_then_ok(argv, **_kw):
+            launches.append(Path(argv[0]))
+            if len(launches) == 1:
+                raise releases.ProcessError("файл занят")
+            return 77
+
+        monkeypatch.setattr(releases, "spawn_hidden", busy_then_ok)
+        check = _check(current="1.3.20", available=False)
+
+        def run():
+            return autoupdate.execute(state, _Session(client, ctx), _settings(),
+                                      trigger="schedule", now=NOW, check=check)
+
+        assert run()["reason"] != "nothing_staged"
+        assert releases.prune_stale_installer_staged(state, ctx) is False, "ремонт не закончен"
+        payload = run()
+
+        assert (payload["decision"], payload["reason"]) == ("applied", "policy_ok")
+        assert len(launches) == 2 and launches[-1].is_file()
+        assert len(client.file_calls) == 1, "повторный проход не качает установщик заново"
+        assert state.releases["auto"]["repair"] is True
+        log.write_bytes(b"Installation process succeeded.\r\n")
+        _launched_finished(state, log)
+        assert autoupdate.reconcile_pending(state, now=NOW)["kind"] == "installed"
+        assert releases.prune_stale_installer_staged(state, ctx) is True
+
     def test_repair_stops_after_failure_limit(self, env, monkeypatch):
         state, ctx, binary, _m = env
         _mixed_delivery(binary)
