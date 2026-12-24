@@ -17,6 +17,8 @@
   читает его из хранилища секретов BPMkit сам.
 * Задача не заменяет кнопку «Запустить»: если ``serve-http`` уже работает (поднят диспетчером),
   повторный экземпляр отказывается на занятом порту и тихо завершается.
+* Команда задачи запоминается (``remember_task_command``): по ней «Остановить» узнаёт сервер,
+  поднятый задачей, и после смены настроек или удаления самой задачи.
 * Вне Windows возможности нет: ``supported=False``.
 """
 
@@ -187,6 +189,7 @@ class LogonTaskController:
         if rc == 0:
             command, arguments = _xml_field(xml, "Command"), _xml_field(xml, "Arguments")
             payload["command"] = f"{command} {arguments}".strip()
+            self.remote.remember_task_command(command, arguments)
             expected = self._expected()
             if expected is not None:
                 payload["up_to_date"] = (command, arguments) == expected

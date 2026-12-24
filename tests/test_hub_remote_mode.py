@@ -8,6 +8,10 @@
 from __future__ import annotations
 
 import json
+import socket
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -38,8 +42,13 @@ def _never_run_real_cli(monkeypatch):
     rm.invalidate_token_cache()
     monkeypatch.setattr(rm, "default_cli_runner",
                         lambda argv, env=None, timeout=None: (1, '{"ok": false, "present": false}', ""))
+    # Процессы и порты машины, на которой идёт набор, на ответы не влияют.
+    monkeypatch.setattr(rm, "system_table", lambda: None, raising=False)
+    monkeypatch.setattr(rm, "process_create_time", lambda pid: None, raising=False)
     yield
     rm.invalidate_token_cache()
+
+
 HEALTH = {"ok": True, "version": "1.2.16", "profile": "default", "tools": 40,
           "transport": "streamable-http", "auth": "bearer"}
 
@@ -1010,3 +1019,165 @@ def test_parallel_consent_and_hosts_requests_share_one_process(tmp_path, monkeyp
         assert len(calls) == 1
     mcp_overview.invalidate()
     consent_api.invalidate_cache()
+
+
+# --- сервер, поднятый задачей «при входе в Windows» ---
+
+_SID = "S-1-5-21-1-2-3-1001"
+_EXE = "C:\\BPMkit\\server\\BPMkit.exe"
+
+
+class _Table:
+    """Подставная таблица процессов и слушающих портов."""
+
+    def __init__(self, listen, procs):
+        self.listen = dict(listen)          # порт -> pid
+        self.procs = dict(procs)            # pid -> (ppid, имя, ProcessInfo | None)
+
+    def own_sid(self):
+        return _SID
+
+    def listeners(self):
+        return [(port, pid) for port, pid in self.listen.items()]
+
+    def rows(self):
+        return {pid: (ppid, name) for pid, (ppid, name, _i) in self.procs.items()}
+
+    def describe(self, pid):
+        return self.procs[pid][2] if pid in self.procs else None
+
+    def kill(self, pid):
+        """Как taskkill /T: процесс и его потомки."""
+        for child in [p for p, row in self.procs.items() if row[0] == pid]:
+            self.kill(child)
+        self.procs.pop(pid, None)
+        self.listen = {port: p for port, p in self.listen.items() if p != pid}
+
+
+def _serve_argv(port=8766, exe=_EXE):
+    return tuple(build_serve_argv(HubConfig(remote_port=port), [exe]))
+
+
+def _info(argv=None, *, exe=_EXE, created=1000.0, sid=_SID):
+    from standkit_hub.serve_processes import ProcessInfo
+    return ProcessInfo(exe=exe, argv=argv or _serve_argv(), created=created, sid=sid)
+
+
+def _task_world(tmp_path, table, **cfg_over):
+    w = _World()
+    w.health = HEALTH
+
+    def stop(pid, timeout=10.0):
+        w.stopped.append(pid)
+        table.kill(pid)
+        return True
+
+    c = RemoteModeController(
+        _cfg(tmp_path, **cfg_over), cli_resolver=lambda: CLI, spawn=w.spawn,
+        alive=lambda pid: pid in table.procs, stopper=stop,
+        probe=lambda host, port: HEALTH if port in table.listen else None,
+        has_secret=lambda ref: True, sleep=lambda s: None, image_of=lambda pid: None,
+        startup_wait=0.5, processes=table)
+    return w, c
+
+
+@pytest.mark.parametrize("settings_port", [8766, 8799], ids=["тот же порт", "порт в настройках сменили"])
+def test_server_started_by_logon_task_is_shown_and_stopped(tmp_path, settings_port):
+    """Сервер поднят задачей Планировщика (загрузчик + потомок, слушает потомок)."""
+    table = _Table({8766: 71}, {
+        5: (1, "svchost.exe", None),
+        70: (5, "BPMkit.exe", _info()),
+        71: (70, "BPMkit.exe", _info(created=1001.0)),
+        90: (1, "BPMkit.exe", _info((_EXE, "mcp")))})      # stdio-сервер ИИ-хоста
+    w, c = _task_world(tmp_path, table, remote_port=settings_port)
+    if settings_port != 8766:
+        assert c.status()["state"] == "stopped"     # чем запущен старый порт -- ещё не доказано
+        c.remember_task_command(_EXE, subprocess.list2cmdline(_serve_argv()[1:]))
+    st = c.status()
+    assert (st["state"], st["origin"], st["pid"], st["port"]) == ("running", "task", 71, 8766)
+    assert "задачей" in st["note"] and st["url"].endswith(":8766/mcp")
+    assert ("8799" in st["note"]) == (settings_port == 8799)
+    with pytest.raises(RemoteModeError, match="Остановить"):
+        c.start()
+    assert w.spawned == []
+    assert c.stop() is True
+    assert w.stopped == [70] and set(table.procs) == {5, 90}
+    assert c.status()["state"] == "stopped"
+
+
+@pytest.mark.parametrize("case", ["other-exe", "other-args", "other-user", "unreadable",
+                                  "replaced-before-stop", "stale-pid-file"])
+def test_foreign_process_on_the_port_is_never_stopped(tmp_path, case):
+    """Принадлежность не доказана или изменилась -- процесс не трогаем и говорим об этом."""
+    info = {
+        "other-exe": _info(exe="D:\\other\\BPMkit.exe"),
+        "other-args": _info(_serve_argv() + ("--allow-shell-run",)),
+        "other-user": _info(sid="S-1-5-21-9-9-9-1002"),
+        "unreadable": None,
+        "stale-pid-file": _info(exe="D:\\other\\BPMkit.exe"),
+    }.get(case, _info())
+    table = _Table({8766: 70}, {70: (1, "BPMkit.exe", info)})
+    w, c = _task_world(tmp_path, table)
+    if case == "replaced-before-stop":
+        answers = [_info(), _info(created=5000.0)]          # pid достался другому процессу
+        table.describe = lambda pid: answers.pop(0) if len(answers) > 1 else answers[0]
+    if case == "stale-pid-file":
+        # pid прошлого запуска достался блокноту, а на порту отвечает другой сервер
+        table.procs[4321] = (1, "notepad.exe", None)
+        c._write_state(4321)
+        c._image_of = lambda pid: "notepad.exe"
+    with pytest.raises(RemoteModeError, match="не останавливает|сменился"):
+        c.stop()
+    assert w.stopped == []
+    if case != "replaced-before-stop":
+        st = c.status()
+        assert st["running"] is False and "не останавливает" in st["note"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="таблицы процессов и портов Windows")
+def test_real_server_outside_dispatcher_is_found_and_stopped(tmp_path, monkeypatch):
+    """Настоящие процессы на свободном порту: свой найден и остановлен, чужой остался."""
+    from standkit_hub import serve_processes
+    script = tmp_path / "srv.py"
+    script.write_text(
+        "import sys, http.server as h\n"
+        "class H(h.BaseHTTPRequestHandler):\n"
+        "    def do_GET(self):\n"
+        "        self.send_response(200); self.end_headers(); self.wfile.write(b'{\"ok\": true}')\n"
+        "    def log_message(self, *a): pass\n"
+        "h.HTTPServer(('127.0.0.1', int(sys.argv[sys.argv.index('--port') + 1])), H).serve_forever()\n",
+        encoding="utf-8")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    cfg = _cfg(tmp_path, remote_port=port)
+    argv = build_serve_argv(cfg, [sys.executable, str(script)])
+    monkeypatch.setattr(rm, "system_table", serve_processes.system_table)
+    c = RemoteModeController(cfg, cli_resolver=lambda: [sys.executable, str(script)],
+                             has_secret=lambda ref: True)
+
+    def run(args):
+        proc = subprocess.Popen(args, creationflags=subprocess.CREATE_NO_WINDOW)
+        deadline = time.monotonic() + 30
+        while rm.default_health_probe("127.0.0.1", port) is None and time.monotonic() < deadline:
+            time.sleep(0.2)
+        return proc
+
+    stranger = run(argv + ["--other"])
+    try:
+        assert c.status()["running"] is False
+        with pytest.raises(RemoteModeError, match="не останавливает"):
+            c.stop()
+        assert stranger.poll() is None
+    finally:
+        stranger.kill()
+        stranger.wait(10)
+    own = run(argv)
+    try:
+        st = c.status()
+        assert (st["state"], st["port"], st["origin"]) == ("running", port, "other")
+        assert c.stop(timeout=1.0) is True
+        assert own.wait(10) is not None and c.status()["state"] == "stopped"
+    finally:
+        if own.poll() is None:
+            own.kill()

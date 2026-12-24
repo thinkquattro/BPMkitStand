@@ -3248,6 +3248,7 @@
     if (!el) return;
     let text = REMOTE_STATE_TEXT[data.state] || data.state;
     if (data.state === "running" && data.pid) text += ` (pid ${data.pid}, ${data.host}:${data.port})`;
+    if (data.note) text += `; ${data.note}`; // кто поднял сервер, если не диспетчер
     const tokenState = data.token_state || (data.token_present ? "present" : "absent");
     text += REMOTE_TOKEN_TEXT[tokenState] || "";
     el.textContent = text;
