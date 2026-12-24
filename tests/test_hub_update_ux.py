@@ -76,55 +76,76 @@ def test_apply_hub_error_shows_overlay_with_check_button_not_silent_error():
     # errorEl уже закрытого окна.
     assert "showInstallOverlay(" in body
     assert '"Проверить"' in body
-    assert "window.location.reload()" in body
+    assert "recheckHubAndReload(" in body
     assert "closeUpdatesDialog()" in body
 
 
-# Ответы диспетчера вкладке без сессии: probe — /api/version, outcome — исход по билету.
+# Что видит вкладка по времени: [до какой миллисекунды, ответ /api/version, исход по билету].
+# Первым ещё до 5 с отвечает ПРЕЖНИЙ процесс — на нём страницу перезагружать нельзя.
+_OLD, _GAP = [5000, "ok", "pending"], [12000, "down", None]
+_END = 10 ** 9
 WAIT_CASES = {
-    "failed": {"probe": "unauthorized", "outcome": {"state": "failed", "reason": "файл занят"}},
-    "ok": {"probe": "unauthorized", "outcome": {"state": "ok", "reason": ""}},
-    "pending": {"probe": "unauthorized", "outcome": {"state": "pending", "reason": ""}},
-    "no_endpoint": {"probe": "unauthorized", "outcome": None},
-    "down": {"probe": "down", "outcome": None},
-    "session": {"probe": "ok", "outcome": None},
+    "failed": [[_END, "unauthorized", "failed"]],
+    "ok": [[_END, "unauthorized", "ok"]],
+    "pending": [[_END, "unauthorized", "pending"]],
+    "no_endpoint": [[_END, "unauthorized", None]],
+    "down": [[_END, "down", None]],
+    # успех, новая вкладка обновила cookie: прежний жив, пауза, новый
+    "updated_session": [_OLD, _GAP, [_END, "ok", "ok"]],
+    # то же, но паузу между опросами не застали
+    "updated_no_gap": [[12000, "ok", "pending"], [_END, "ok", "ok"]],
+    # отказ: помощник поднял прежнюю версию, cookie обновлён новой вкладкой
+    "failed_session": [_OLD, _GAP, [_END, "ok", "failed"]],
+    # диспетчер так и не перезапустился: прежний отвечает всё время
+    "old_only": [[_END, "ok", "pending"]],
+    # исход по билету узнать нельзя, но перезапуск виден по обрыву связи
+    "no_endpoint_restarted": [_OLD, _GAP, [_END, "ok", None]],
 }
 
 
 @pytest.mark.skipif(__import__("shutil").which("node") is None,
                     reason="node недоступен в этой среде")
 def test_wait_for_hub_restart_never_claims_success_without_outcome(tmp_path):
+    """Исход виден всегда; перезагрузка — только на подтверждённый новый живой процесс."""
     import shutil
     import subprocess
     js = _read_js()
     functions = "\n".join(_extract_function(js, n) for n in (
         "rememberPendingHubUpdate", "readHubUpdateOutcome", "showHubUpdateFailed",
-        "waitForHubRestart"))
+        "recheckHubAndReload", "waitForHubRestart"))
     script = f'''
 const cases = {json.dumps(WAIT_CASES, ensure_ascii=False)};
 const HUB_UPDATE_PENDING_KEY = "k", HUB_SHORTCUT_HINT = "ярлыком";
 const HUB_SELF_UPDATE_WAIT_MS = 120000, HUB_SELF_UPDATE_POLL_MS = 1500;
 const INSTALL_SESSION_WAIT_MS = 30000;
-let now = 0, current = null, overlay = null, reloads = 0, tickets = [], hubVersion = "1";
+let now = 0, current = null, overlay = null, reloads = [], tickets = [], hubVersion = "1";
 Date.now = () => now;
 const sleep = async (ms) => {{ now += ms; }};
 const sessionStorage = {{ setItem() {{}} }};
-const window = {{ location: {{ reload() {{ reloads += 1; }} }} }};
-const probeHubByCookie = async () => current.probe;
+const window = {{ location: {{ reload() {{ reloads.push(now); }} }} }};
+const phase = () => current.find((p) => now < p[0]);
+const probeHubByCookie = async () => phase()[1];
 const showInstallOverlay = (text, hint, closable, label, handler, details) => {{
   overlay = {{ text, hint, label: label || "", handler, details: details || "" }}; }};
 const fetch = async (url, opts) => {{
   tickets.push(url + " " + opts.headers["X-Standkit-Update-Ticket"]);
-  return {{ ok: !!current.outcome, json: async () => current.outcome }}; }};
+  const state = phase()[2];
+  if (phase()[1] === "down") throw new TypeError("refused");
+  return {{ ok: !!state, json: async () => ({{ state, reason: state === "failed" ? "файл занят" : "" }}) }}; }};
 {functions}
 (async () => {{
   const out = {{}};
   for (const [name, c] of Object.entries(cases)) {{
-    now = 0; current = c; reloads = 0; tickets = [];
+    now = 0; current = c; reloads = []; tickets = []; overlay = null;
     await waitForHubRestart({{ log: "C:\\\\hub_self_update.log", outcome_ticket: "T" }});
-    out[name] = {{ text: overlay.text, hint: overlay.hint, label: overlay.label, reloads, now,
+    out[name] = {{ text: overlay.text, hint: overlay.hint, label: overlay.label, reloads: reloads.slice(), now,
                   details: overlay.details, ticket: tickets[0] || "" }};
     if (name === "failed") {{ await overlay.handler(); out.failed_click = overlay.hint; }}
+    if (name === "down") {{
+      await overlay.handler(); out.down_click = [reloads.length, overlay.hint];
+      current = [[1e9, "ok", null]];
+      await overlay.handler(); out.alive_click = reloads.length;
+    }}
   }}
   console.log(JSON.stringify(out));
 }})();
@@ -136,20 +157,29 @@ const fetch = async (url, opts) => {{
     assert proc.returncode == 0, proc.stderr
     r = json.loads(proc.stdout)
 
-    assert r["failed"]["text"] == "Обновление диспетчера не удалось."
-    assert "файл занят" in r["failed"]["details"] and "hub_self_update.log" in r["failed"]["details"]
-    assert r["failed"]["label"] == "Обновить установщиком"
+    for name in ("failed", "failed_session"):
+        assert r[name]["text"] == "Обновление диспетчера не удалось.", name
+        assert "файл занят" in r[name]["details"], name
+        assert "hub_self_update.log" in r[name]["details"], name
+        assert r[name]["label"] == "Обновить установщиком" and r[name]["reloads"] == [], name
+        assert r[name]["now"] < 120000, name
     assert r["failed"]["ticket"] == "/api/hub/self-update-outcome T"
-    assert r["failed"]["now"] < 120000
     # Без сессии кнопка не молчит, а говорит, где открыть окно «Обновления».
     assert "потеряла связь" in r["failed_click"]
     assert r["ok"]["text"].startswith("Диспетчер обновлён и перезапущен")
-    for name in ("pending", "no_endpoint", "down"):
+    # Перезагрузка — одна и только после того, как отвечает новый процесс.
+    for name in ("updated_session", "updated_no_gap", "no_endpoint_restarted"):
+        assert len(r[name]["reloads"]) == 1 and r[name]["reloads"][0] >= 12000, (name, r[name])
+    for name in ("pending", "no_endpoint", "down", "old_only"):
+        assert r[name]["reloads"] == [], name
         assert "обновлён и" not in r[name]["text"], name
         assert "не удалось" in r[name]["text"] or "неизвестно" in r[name]["text"], name
         assert "hub_self_update.log" in r[name]["details"], name
         assert r[name]["label"] == "Проверить", name
-    assert r["session"]["reloads"] == 1
+    assert r["old_only"]["text"].startswith("Не дождались перезапуска")
+    # «Проверить» при молчащем диспетчере не уводит на страницу ошибки браузера.
+    assert r["down_click"][0] == 0 and "не отвечает" in r["down_click"][1]
+    assert r["alive_click"] == 1
 
 
 # ======================================================================================

@@ -4331,6 +4331,18 @@
       "Обновить установщиком", openUpdates, details);
   }
 
+  /** «Проверить» после обновления: перезагружать только на живой диспетчер. Иначе
+   * вместо дашборда осталась бы страница браузера «соединение отклонено» — без исхода. */
+  async function recheckHubAndReload(text, details) {
+    if ((await probeHubByCookie()) !== "down") {
+      window.location.reload();
+      return;
+    }
+    showInstallOverlay(text,
+      `Диспетчер пока не отвечает. Нажмите «Проверить» позже или откройте его ${HUB_SHORTCUT_HINT}.`,
+      true, "Проверить", () => recheckHubAndReload(text, details), details);
+  }
+
   async function waitForHubRestart(launch) {
     const logHint = launch && launch.log ? `Журнал: ${launch.log}` : "";
     showInstallOverlay(
@@ -4342,22 +4354,33 @@
     rememberPendingHubUpdate();
     const deadline = Date.now() + HUB_SELF_UPDATE_WAIT_MS;
     let unauthorizedSince = 0;
+    let wentDown = false;
     let outcome = { state: "unknown", reason: "" };
     while (Date.now() < deadline) {
       await sleep(HUB_SELF_UPDATE_POLL_MS);
       const probe = await probeHubByCookie();
-      if (probe === "ok") {
-        // Чем кончилось обновление, скажет reportHubUpdateOutcome после перезагрузки.
-        window.location.reload();
-        return;
+      if (probe === "down") {
+        wentDown = true;
+        continue;
       }
-      if (probe !== "unauthorized") continue;
-      if (!unauthorizedSince) unauthorizedSince = Date.now();
-      if (Date.now() - unauthorizedSince <= INSTALL_SESSION_WAIT_MS) continue;
-      // 401 значит лишь «диспетчер перезапущен», а не «обновлён»: после отказа
-      // помощник поднимает прежнюю версию, и отвечает уже она.
+      // Ответ сервера — ещё не успех: первые секунды отвечает ПРЕЖНИЙ процесс, а после
+      // отказа помощник поднимает прежнюю версию. Судим по исходу помощника.
       outcome = await readHubUpdateOutcome(launch);
-      if (outcome.state !== "pending") break;
+      if (outcome.state === "failed") break;
+      if (probe === "ok") {
+        // Перезагрузка — только на новый живой процесс: его подтверждает исход «ok»
+        // (новая версия) либо уже виденный обрыв связи. Что именно поменялось,
+        // после перезагрузки скажет reportHubUpdateOutcome.
+        if (outcome.state === "ok" || wentDown) {
+          window.location.reload();
+          return;
+        }
+        continue;
+      }
+      // 401: вкладке даётся время получить cookie от новой вкладки диспетчера.
+      if (!unauthorizedSince) unauthorizedSince = Date.now();
+      if (Date.now() - unauthorizedSince > INSTALL_SESSION_WAIT_MS &&
+          outcome.state !== "pending") break;
     }
     if (outcome.state !== "ok" && outcome.state !== "failed") {
       outcome = await readHubUpdateOutcome(launch);
@@ -4374,16 +4397,18 @@
       showHubUpdateFailed(launch, outcome.reason);
       return;
     }
+    const title = unauthorizedSince
+      ? "Диспетчер перезапущен, но узнать, установилась ли новая версия, не удалось."
+      : "Не дождались перезапуска диспетчера — обновился ли он, неизвестно.";
+    const details = (`Откройте диспетчер ${HUB_SHORTCUT_HINT}: версия и причина отказа, ` +
+      `если она есть, — в окне «Обновления». ${logHint}`).trim();
     showInstallOverlay(
-      unauthorizedSince
-        ? "Диспетчер перезапущен, но узнать, установилась ли новая версия, не удалось."
-        : "Не дождались перезапуска диспетчера — обновился ли он, неизвестно.",
+      title,
       "Нажмите «Проверить». Не запускается — запустите установщик BPMkit.",
       true,
       "Проверить",
-      () => { window.location.reload(); },
-      `Откройте диспетчер ${HUB_SHORTCUT_HINT}: версия и причина отказа, если она есть, — в окне ` +
-        `«Обновления». ${logHint}`.trim()
+      () => recheckHubAndReload(title, details),
+      details
     );
   }
 
@@ -4438,7 +4463,7 @@
         "Нажмите «Проверить».",
         true,
         "Проверить",
-        () => { window.location.reload(); },
+        () => recheckHubAndReload("Диспетчер не подтвердил обновление.", describeApiError(e)),
         `${describeApiError(e)}. Проверьте, открылся ли диспетчер заново, и обновите страницу.`
       );
       return;
