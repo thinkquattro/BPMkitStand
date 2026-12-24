@@ -715,6 +715,38 @@ def test_updates_elevation_warning_only_when_install_needs_admin_via_node(tmp_pa
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout) == [False, True, True, False, False]
 
+@pytest.mark.skipif(NODE_BIN is None, reason="node недоступен в этой среде")
+def test_refused_manual_install_shows_elevation_warning_via_node(tmp_path):
+    """GAP-1778: отказ elevation_required по кнопке «Установить» сразу показывает плашку
+    с кнопкой перезапуска, даже если проба каталога прав не потребовала."""
+    import subprocess
+    js = _read_js()
+    names = ("releasesBlock", "installNeedsAdmin", "renderUpdatesElevationWarning")
+    script = "\n".join([*(_extract_function(js, n) for n in names),
+        "async " + _extract_function(js, "installUpdateFlow").removeprefix("async "),
+        "const banner = {hidden: true}; const errorEl = {textContent: ''};",
+        "const byId = (id) => id === 'upd-elevation-warning' ? banner : errorEl;",
+        "let companionBusy = false, lastCompanionStatus = null, kind = '';",
+        "let lastElevationData = {elevated: false, can_restart: true, install_needs_admin: false};",
+        "const COMPANION_ACTION_PATHS = {}, COMPANION_ACTION_BUSY = {}, COMPANION_ACTION_REASONS = {};",
+        "const pendingInstaller = () => ({version: '1.5.130'}), pendingHubInstaller = () => null;",
+        "const confirmPausedInstall = async () => true, styledConfirm = async () => true;",
+        "const INSTALL_CLOSE_APPS_NOTE = '', INSTALL_CLOSE_APPS_DETAILS = '';",
+        "const installerPreviewText = () => '', describeApiError = (e) => e.message;",
+        "const setButtonBusy = () => {}, clearButtonBusy = () => {}, updateCompanionActions = () => {};",
+        "const setNote = () => {}, refreshCompanionStatus = async () => {};",
+        "const apiSend = async () => { const e = new Error('x'); e.data = {kind}; throw e; };",
+        "(async () => { const out = [];",
+        "  for (kind of ['local_io', 'elevation_required']) {",
+        "    await installUpdateFlow({}); out.push(!banner.hidden); }",
+        "  console.log(JSON.stringify(out)); })();"])
+    path = tmp_path / "refused_install.js"
+    path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([NODE_BIN, str(path)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == [False, True]
+
 
 def test_install_needs_admin_follows_install_dir_write_access(tmp_path, monkeypatch):
     """Права нужны, только если каталог установки не пишется без повышения."""

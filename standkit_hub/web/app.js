@@ -4540,6 +4540,12 @@
       rememberPendingInstall(status, staged);
     } catch (e) {
       setNote(errorEl, describeApiError(e));
+      // отказ из-за прав — плашка с кнопкой перезапуска нужна сразу, даже если
+      // проба каталога установки прав не потребовала.
+      if (e && e.data && e.data.kind === "elevation_required" && lastElevationData) {
+        lastElevationData.install_needs_admin = true;
+        renderUpdatesElevationWarning();
+      }
     } finally {
       companionBusy = false;
       clearButtonBusy(btn);
