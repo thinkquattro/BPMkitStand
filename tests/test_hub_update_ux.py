@@ -717,13 +717,15 @@ def test_updates_elevation_warning_only_when_install_needs_admin_via_node(tmp_pa
 
 @pytest.mark.skipif(NODE_BIN is None, reason="node недоступен в этой среде")
 def test_refused_manual_install_shows_elevation_warning_via_node(tmp_path):
-    """GAP-1778: отказ elevation_required по кнопке «Установить» сразу показывает плашку
-    с кнопкой перезапуска, даже если проба каталога прав не потребовала."""
+    """GAP-1778: отказ из-за прав (установка MCP: сразу или по журналу установщика;
+    самообновление диспетчера) даёт причину и кнопку перезапуска с правами."""
     import subprocess
     js = _read_js()
-    names = ("releasesBlock", "installNeedsAdmin", "renderUpdatesElevationWarning")
+    names = ("releasesBlock", "installNeedsAdmin", "renderUpdatesElevationWarning",
+             "requireUpdatesElevation")
     script = "\n".join([*(_extract_function(js, n) for n in names),
-        "async " + _extract_function(js, "installUpdateFlow").removeprefix("async "),
+        *("async " + _extract_function(js, n).removeprefix("async ")
+          for n in ("installUpdateFlow", "applyHubFlow", "waitForInstallerRestart")),
         "const banner = {hidden: true}; const errorEl = {textContent: ''};",
         "const byId = (id) => id === 'upd-elevation-warning' ? banner : errorEl;",
         "let companionBusy = false, lastCompanionStatus = null, kind = '';",
@@ -736,16 +738,28 @@ def test_refused_manual_install_shows_elevation_warning_via_node(tmp_path):
         "const setButtonBusy = () => {}, clearButtonBusy = () => {}, updateCompanionActions = () => {};",
         "const setNote = () => {}, refreshCompanionStatus = async () => {};",
         "const apiSend = async () => { const e = new Error('x'); e.data = {kind}; throw e; };",
+        "let overlay = null, restarted = 0, hubRestarting = 0;",
+        "const INSTALL_POLL_MS = 1, INSTALL_WAIT_MS = 1000, INSTALL_EXIT_GRACE_MS = 0;",
+        "const sleep = async () => {}, installerBlock = (st) => st;",
+        "const apiGet = async () => ({launched: {running: false, needs_admin: true}});",
+        "const showInstallOverlay = (...a) => { overlay = a; }, hideInstallOverlay = () => {};",
+        "const closeUpdatesDialog = () => { hubRestarting++; }, openUpdatesDialog = () => {};",
+        "const restartElevatedFlow = () => { restarted++; };",
         "(async () => { const out = [];",
         "  for (kind of ['local_io', 'elevation_required']) {",
         "    await installUpdateFlow({}); out.push(!banner.hidden); }",
+        "  banner.hidden = true; lastElevationData.install_needs_admin = false;",
+        "  await applyHubFlow({}); out.push(!banner.hidden, hubRestarting);",
+        "  banner.hidden = true; lastElevationData.install_needs_admin = false;",
+        "  await waitForInstallerRestart({}); out.push(overlay[0].includes('права администратора'));",
+        "  overlay[4](); out.push(!banner.hidden, restarted);",
         "  console.log(JSON.stringify(out)); })();"])
     path = tmp_path / "refused_install.js"
     path.write_text(script, encoding="utf-8")
     proc = subprocess.run([NODE_BIN, str(path)], capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=30)
     assert proc.returncode == 0, proc.stderr
-    assert json.loads(proc.stdout) == [False, True]
+    assert json.loads(proc.stdout) == [False, True, True, 0, True, True, 1]
 
 
 def test_install_needs_admin_follows_install_dir_write_access(tmp_path, monkeypatch):

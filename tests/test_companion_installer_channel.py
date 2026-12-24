@@ -24,6 +24,7 @@ from pathlib import Path
 
 import pytest
 
+from standkit_hub import installed_exe
 from standkit_companion import releases
 from standkit_companion import signature as sigmod
 from standkit_companion.errors import ChannelError
@@ -299,6 +300,39 @@ def test_apply_installer_passes_swapbusy_only_when_asked(env, monkeypatch, swap_
     assert (releases.SWAPBUSY_FLAG in launched["args"]) is swap_busy
     assert "/VERYSILENT" in launched["args"], "тихая установка — в обоих случаях"
     assert state.releases["installer_launched"]["swap_busy"] is swap_busy
+
+def test_apply_installer_over_machine_install_keeps_all_users_mode(env, monkeypatch, tmp_path):
+    """GAP-1778: повышенный диспетчер над установкой «для всех» передаёт /ALLUSERS (тихий
+    запуск иначе пошёл бы «для меня» и отказал), без прав -- нет (иначе UAC из тихого
+    режима); отказ BPMKIT_NEEDS_ADMIN виден в статусе после выхода установщика."""
+    state, ctx = env
+    blob = _blob("3.0.2")
+    filename = "bpmkit-setup-3.0.2.exe"
+    client = FakeClient(_installer_meta("3.0.2", blob, filename=filename), blob,
+                        sidecar=_installer_sidecar(filename, blob))
+    releases.stage_installer(client, state, ctx, version="3.0.2")
+    launched = []
+
+    class _FakeProcess:
+        pid = 4343
+
+    def _fake_popen(args, **kwargs):
+        launched.append(list(args))
+        return _FakeProcess()
+
+    monkeypatch.setattr("subprocess.Popen", _fake_popen)
+    for elevated, machine in ((True, True), (False, True), (True, False)):
+        monkeypatch.setattr(releases, "is_elevated", lambda: elevated)
+        monkeypatch.setattr(installed_exe, "is_machine_install_only", lambda: machine)
+        releases.apply_installer(state, ctx)
+    assert ["/ALLUSERS" in args for args in launched] == [True, False, False]
+
+    monkeypatch.setattr(releases, "is_alive", lambda pid: False)
+    assert releases.installer_status(state)["launched"]["needs_admin"] is False
+    log = tmp_path / "setup.log"
+    log.write_text("2026-12-24 10:00:00.000   BPMKIT_NEEDS_ADMIN: machine_install\n", encoding="utf-8")
+    state.releases["installer_launched"]["log"] = str(log)
+    assert releases.installer_status(state)["launched"]["needs_admin"] is True
 
 
 @pytest.mark.parametrize("frozen", [True, False])
