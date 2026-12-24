@@ -26,7 +26,7 @@ import pytest
 import standkit_hub.self_version as sv
 import standkit_hub.server as server_module
 from tests.test_gap604_updates_badge import _extract_function, _read_js
-from tests.test_hub_server import _request, _start_hub
+from tests.test_hub_server import _close_hub_servers, _request, _start_hub  # noqa: F401 - autouse-фикстура
 
 WEB_DIR = server_module.Path(server_module.__file__).parent / "web"
 NODE = shutil.which("node")

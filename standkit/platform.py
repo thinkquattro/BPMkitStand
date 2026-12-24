@@ -327,6 +327,16 @@ def current_user_sid() -> Optional[str]:
     ``standkit_hub.instance.should_takeover``) трактует это как «не проверяем»,
     а не как отказ.
     """
+    return _process_token_sid(None)
+
+
+def process_user_sid(pid: int) -> Optional[str]:
+    """SID владельца процесса ``pid``; ``None`` -- не Windows, нет прав, процесса нет."""
+    return _process_token_sid(pid)
+
+
+def _process_token_sid(pid: Optional[int]) -> Optional[str]:
+    """SID из токена процесса ``pid`` (``None`` -- текущий процесс)."""
     if sys.platform != "win32":
         return None
     try:
@@ -347,8 +357,23 @@ def current_user_sid() -> Optional[str]:
         TOKEN_QUERY = 0x0008
         TokenUser = 1
 
+        opened = None
+        if pid is None:
+            process = kernel32.GetCurrentProcess()
+        else:
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            process = opened = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not process:
+                return None
         htoken = wintypes.HANDLE()
-        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(htoken)):
+        try:
+            ok = advapi32.OpenProcessToken(process, TOKEN_QUERY, ctypes.byref(htoken))
+        finally:
+            if opened:
+                kernel32.CloseHandle(opened)
+        if not ok:
             return None
         try:
             size = wintypes.DWORD(0)
@@ -583,6 +608,39 @@ def process_create_time(pid: int) -> Optional[float]:
         if sys.platform.startswith("linux"):
             return _linux_process_create_time(pid)
         return None
+    except Exception:
+        return None
+
+
+def process_image_path(pid: int) -> Optional[str]:
+    """
+    Полный путь исполняемого файла процесса (Windows, ``QueryFullProcessImageNameW``) -- без
+    запуска ``tasklist``/PowerShell. ``None`` -- не Windows, нет прав, процесса нет.
+    """
+    if sys.platform != "win32" or pid <= 0:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return None
+        try:
+            size = wintypes.DWORD(32768)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return None
+            return buf.value or None
+        finally:
+            kernel32.CloseHandle(handle)
     except Exception:
         return None
 
