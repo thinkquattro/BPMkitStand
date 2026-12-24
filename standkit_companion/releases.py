@@ -86,7 +86,9 @@ from typing import Optional
 
 from standkit import __version__ as _standkit_version
 from standkit.registry import bpmkit_config_dir
-from standkit.platform import ProcessError, independent_child_env, is_alive, spawn_hidden
+from standkit.platform import (ProcessError, independent_child_env, is_alive, is_elevated,
+                              spawn_hidden)
+from standkit_hub import installed_exe as _installed_exe
 
 from . import fsutil, mcp_mutex, signature
 from .backend import CONTENT_PREFIX
@@ -1973,6 +1975,9 @@ def installer_status(state, *, now_iso: Optional[str] = None) -> dict:
             except Exception:  # noqa: BLE001 - статус не имеет права упасть из-за OS-проверки
                 running = False
         launched_out["running"] = running
+        # Тихий установщик об отказе из-за прав говорит только строкой журнала.
+        from .autoupdate import _installer_needs_admin
+        launched_out["needs_admin"] = not running and _installer_needs_admin(launched.get("log"))
     return {"staged": staged, "launched": launched_out}
 
 
@@ -2146,6 +2151,11 @@ def apply_installer(state, ctx, *, target: Optional[str] = None,
                 f"/LOG={setup_log}"]
         if swap_busy:
             argv.append(SWAPBUSY_FLAG)
+        # Тихий запуск без ключа режима всегда «для меня», даже у повышенного процесса, и
+        # поверх установки «для всех» отказывает. Без прав ключ не передаём: он поднял бы UAC.
+        if is_elevated() is True:
+            if _installed_exe.is_machine_install_only():
+                argv.append("/ALLUSERS")
         # Установщик переживает вызывающего (CLI BPMkit выходит сразу после запуска) и
         # сам зовёт `bpmkit.exe setup …`: переменные загрузчика PyInstaller frozen-родителя
         # ему не передаются (`independent_child_env`), иначе тот `bpmkit.exe` взял бы

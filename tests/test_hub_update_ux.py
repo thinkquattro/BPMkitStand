@@ -715,6 +715,54 @@ def test_updates_elevation_warning_only_when_install_needs_admin_via_node(tmp_pa
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout) == [False, True, True, False, False]
 
+@pytest.mark.skipif(NODE_BIN is None, reason="node недоступен в этой среде")
+def test_refused_manual_install_shows_elevation_warning_via_node(tmp_path):
+    """Отказ из-за прав (установка MCP: сразу или по журналу установщика;
+    самообновление диспетчера) даёт причину и кнопку перезапуска с правами."""
+    import subprocess
+    js = _read_js()
+    names = ("releasesBlock", "installNeedsAdmin", "renderUpdatesElevationWarning",
+             "requireUpdatesElevation")
+    script = "\n".join([*(_extract_function(js, n) for n in names),
+        *("async " + _extract_function(js, n).removeprefix("async ")
+          for n in ("installUpdateFlow", "applyHubFlow", "waitForInstallerRestart")),
+        "const banner = {hidden: true}; const errorEl = {textContent: ''};",
+        "const byId = (id) => id === 'upd-elevation-warning' ? banner : errorEl;",
+        "let companionBusy = false, lastCompanionStatus = null, kind = '';",
+        "let lastElevationData = {elevated: false, can_restart: true, install_needs_admin: false};",
+        "const COMPANION_ACTION_PATHS = {}, COMPANION_ACTION_BUSY = {}, COMPANION_ACTION_REASONS = {};",
+        "const pendingInstaller = () => ({version: '1.5.130'}), pendingHubInstaller = () => null;",
+        "const confirmPausedInstall = async () => true, styledConfirm = async () => true;",
+        "const INSTALL_CLOSE_APPS_NOTE = '', INSTALL_CLOSE_APPS_DETAILS = '';",
+        "const installerPreviewText = () => '', describeApiError = (e) => e.message;",
+        "const setButtonBusy = () => {}, clearButtonBusy = () => {}, updateCompanionActions = () => {};",
+        "const setNote = () => {}, refreshCompanionStatus = async () => {};",
+        "const apiSend = async () => { const e = new Error('x'); e.data = {kind}; throw e; };",
+        "let overlay = null, restarted = 0, hubRestarting = 0;",
+        "const INSTALL_POLL_MS = 1, INSTALL_WAIT_MS = 1000, INSTALL_EXIT_GRACE_MS = 0;",
+        "const sleep = async () => {}, installerBlock = (st) => st;",
+        "const apiGet = async () => ({launched: {running: false, needs_admin: true}});",
+        "const showInstallOverlay = (...a) => { overlay = a; }, hideInstallOverlay = () => {};",
+        "const closeUpdatesDialog = () => { hubRestarting++; }, openUpdatesDialog = () => {};",
+        "const restartElevatedFlow = () => { restarted++; };",
+        "const INSTALL_PENDING_KEY = 'pending', removed = [];",
+        "const sessionStorage = {removeItem: (k) => removed.push(k)};",
+        "(async () => { const out = [];",
+        "  for (kind of ['local_io', 'elevation_required']) {",
+        "    await installUpdateFlow({}); out.push(!banner.hidden); }",
+        "  banner.hidden = true; lastElevationData.install_needs_admin = false;",
+        "  await applyHubFlow({}); out.push(!banner.hidden, hubRestarting);",
+        "  banner.hidden = true; lastElevationData.install_needs_admin = false;",
+        "  await waitForInstallerRestart({}); out.push(overlay[0].includes('права администратора'));",
+        "  overlay[4](); out.push(!banner.hidden, restarted, removed.join());",
+        "  console.log(JSON.stringify(out)); })();"])
+    path = tmp_path / "refused_install.js"
+    path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([NODE_BIN, str(path)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == [False, True, True, 0, True, True, 1, 'pending']
+
 
 def test_install_needs_admin_follows_install_dir_write_access(tmp_path, monkeypatch):
     """Права нужны, только если каталог установки не пишется без повышения."""

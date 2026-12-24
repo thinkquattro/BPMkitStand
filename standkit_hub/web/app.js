@@ -3933,6 +3933,14 @@
     banner.hidden = !(data && data.elevated === false && data.can_restart && installNeedsAdmin());
   }
 
+  // установке отказано из-за прав: показать плашку, даже если проба каталога
+  // установки прав не потребовала.
+  function requireUpdatesElevation() {
+    if (!lastElevationData) return;
+    lastElevationData.install_needs_admin = true;
+    renderUpdatesElevationWarning();
+  }
+
   /** «обновлено 2 ч назад» / «обновлено 08.09.2026 13:40» — по возрасту метки. */
   function describeMoment(value) {
     if (!value) return "ещё не было";
@@ -4230,6 +4238,27 @@
         try {
           const st = await apiGet("/api/companion/status");
           const launched = installerBlock(st).launched;
+          if (launched && launched.needs_admin) {
+            // установки не было: после перезапуска с правами не подводить ей итог.
+            try {
+              sessionStorage.removeItem(INSTALL_PENDING_KEY);
+            } catch (e) {
+              // хранилище запрещено — записи там и нет
+            }
+            showInstallOverlay(
+              "Обновление не установлено: нужны права администратора.",
+              "Перезапустите диспетчер с правами и нажмите «Установить» ещё раз.",
+              true, "Перезапустить с правами администратора",
+              () => {
+                hideInstallOverlay();
+                openUpdatesDialog();
+                requireUpdatesElevation();
+                restartElevatedFlow(byId("upd-elevation-restart-btn"));
+              },
+              launched.log ? `Журнал установки: ${launched.log}` : logHint
+            );
+            return;
+          }
           if (launched && launched.running === false && Date.now() - startedAt > INSTALL_EXIT_GRACE_MS) {
             showInstallOverlay(
               "Установщик завершился, а диспетчер не перезапускался — обновление, скорее всего, не установлено.",
@@ -4473,16 +4502,22 @@
       // сервер сразу вызывает request_self_shutdown, поэтому ответ
       // может оборваться — ошибку нельзя писать в errorEl уже закрытого окна.
       // Явный оверлей с кнопкой «Проверить» вместо молчаливой ошибки.
-      closeUpdatesDialog();
-      showInstallOverlay(
-        "Диспетчер не подтвердил обновление — возможно, он уже перезапускается.",
-        "Нажмите «Проверить».",
-        true,
-        "Проверить",
-        () => recheckHubAndReload("Диспетчер не подтвердил обновление.", describeApiError(e)),
-        `${describeApiError(e)}. Проверьте, открылся ли диспетчер заново, и обновите страницу.`
-      );
-      return;
+      // Отказ из-за прав -- не обрыв: диспетчер жив, причина остаётся в окне.
+      if (e && e.data && e.data.kind === "elevation_required") {
+        setNote(errorEl, describeApiError(e));
+        requireUpdatesElevation();
+      } else {
+        closeUpdatesDialog();
+        showInstallOverlay(
+          "Диспетчер не подтвердил обновление — возможно, он уже перезапускается.",
+          "Нажмите «Проверить».",
+          true,
+          "Проверить",
+          () => recheckHubAndReload("Диспетчер не подтвердил обновление.", describeApiError(e)),
+          `${describeApiError(e)}. Проверьте, открылся ли диспетчер заново, и обновите страницу.`
+        );
+        return;
+      }
     } finally {
       companionBusy = false;
       clearButtonBusy(btn);
@@ -4540,6 +4575,9 @@
       rememberPendingInstall(status, staged);
     } catch (e) {
       setNote(errorEl, describeApiError(e));
+      // отказ из-за прав — плашка с кнопкой перезапуска нужна сразу, даже если
+      // проба каталога установки прав не потребовала.
+      if (e && e.data && e.data.kind === "elevation_required") requireUpdatesElevation();
     } finally {
       companionBusy = false;
       clearButtonBusy(btn);
