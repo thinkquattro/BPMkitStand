@@ -117,6 +117,7 @@ def test_wait_for_hub_restart_never_claims_success_without_outcome(tmp_path):
 const cases = {json.dumps(WAIT_CASES, ensure_ascii=False)};
 const HUB_UPDATE_PENDING_KEY = "k", HUB_SHORTCUT_HINT = "ярлыком";
 const HUB_SELF_UPDATE_WAIT_MS = 120000, HUB_SELF_UPDATE_POLL_MS = 1500;
+const HUB_FETCH_TIMEOUT_MS = 5000;
 const INSTALL_SESSION_WAIT_MS = 30000;
 let now = 0, current = null, overlay = null, reloads = [], tickets = [], hubVersion = "1";
 Date.now = () => now;
@@ -180,6 +181,168 @@ const fetch = async (url, opts) => {{
     # «Проверить» при молчащем диспетчере не уводит на страницу ошибки браузера.
     assert r["down_click"][0] == 0 and "не отвечает" in r["down_click"][1]
     assert r["alive_click"] == 1
+
+
+# Настоящие probeHubByCookie и readHubUpdateOutcome на поддельном fetch. Фаза: [до какой
+# миллисекунды, /api/version, исход по билету]; "hang" — соединение принято, ответа нет.
+FETCH_CASES = {
+    "version_hangs": [[10 ** 9, "hang", "hang"]],
+    "outcome_hangs": [[10 ** 9, 401, "hang"]],
+    "body_hangs": [[10 ** 9, 401, "hang_body"]],
+    # прежний процесс жив, один опрос версии сорвался
+    "blip_pending": [[3000, 200, "pending"], [4500, "refused", "refused"],
+                     [10 ** 9, 200, "pending"]],
+    "blip_unknown": [[3000, 200, "pending"], [4500, "refused", "refused"],
+                     [10 ** 9, 200, "refused"]],
+    # обрыв долгий, но отвечает снова прежний: пока помощник не отчитался, не перезагружаем
+    "outage_pending": [[3000, 200, "pending"], [12000, "refused", "refused"],
+                       [10 ** 9, 200, "pending"]],
+}
+
+
+@pytest.mark.skipif(__import__("shutil").which("node") is None,
+                    reason="node недоступен в этой среде")
+def test_wait_for_hub_restart_survives_hung_request_and_blip(tmp_path):
+    """Повисший запрос не держит оверлей вечно; разовый сбой опроса не перезагружает."""
+    import shutil
+    import subprocess
+    js = _read_js()
+    functions = "\n".join(_extract_function(js, n) for n in (
+        "probeHubByCookie", "rememberPendingHubUpdate", "readHubUpdateOutcome",
+        "showHubUpdateFailed", "recheckHubAndReload", "waitForHubRestart"))
+    limit = re.search(r"const HUB_FETCH_TIMEOUT_MS = (\d+)", js)
+    script = f'''
+const cases = {json.dumps(FETCH_CASES)};
+const HUB_UPDATE_PENDING_KEY = "k", HUB_SHORTCUT_HINT = "ярлыком";
+const HUB_SELF_UPDATE_WAIT_MS = 120000, HUB_SELF_UPDATE_POLL_MS = 1500;
+const HUB_FETCH_TIMEOUT_MS = {limit.group(1) if limit else 0};
+const INSTALL_SESSION_WAIT_MS = 30000;
+let now = 0, current = null, overlay = null, reloads = 0, hubVersion = "1";
+Date.now = () => now;
+const sleep = async (ms) => {{ now += ms; }};
+// Таймер срабатывает, только когда ждать больше нечего, и двигает виртуальные часы.
+const setTimeout = (fn, ms) => setImmediate(() => {{ now += ms; fn(); }});
+const clearTimeout = (h) => clearImmediate(h);
+const sessionStorage = {{ setItem() {{}} }};
+const window = {{ location: {{ reload() {{ reloads += 1; }} }} }};
+const showInstallOverlay = (text) => {{ overlay = text; }};
+const hang = (signal) => new Promise((resolve, reject) => {{
+  if (signal) signal.addEventListener("abort", () => reject(new Error("aborted"))); }});
+const fetch = async (url, opts) => {{
+  const phase = current.find((p) => now < p[0]);
+  const what = url === "/api/version" ? phase[1] : phase[2];
+  if (what === "hang") return hang(opts.signal);
+  if (what === "hang_body") return {{ ok: true, json: () => hang(opts.signal) }};
+  if (what === "refused") throw new TypeError("refused");
+  if (url === "/api/version") return {{ ok: what === 200, status: what }};
+  return {{ ok: true, json: async () => ({{ state: what, reason: "" }}) }}; }};
+{functions}
+const out = {{}};
+process.on("exit", () => console.log(JSON.stringify(out)));
+(async () => {{
+  for (const [name, c] of Object.entries(cases)) {{
+    now = 0; current = c; reloads = 0; overlay = null;
+    out[name] = {{ text: "(оверлей завис)", reloads: 0, now: 0 }};
+    await waitForHubRestart({{ log: "C:\\\\hub_self_update.log", outcome_ticket: "T" }});
+    out[name] = {{ text: overlay, reloads, now }};
+  }}
+}})();
+'''
+    path = tmp_path / "hang.js"
+    path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([shutil.which("node"), str(path)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    r = json.loads(proc.stdout)
+
+    assert sorted(r) == sorted(FETCH_CASES), r
+    for name, got in r.items():
+        assert got["reloads"] == 0, (name, got)
+        assert "неизвестно" in got["text"] or "не удалось" in got["text"], (name, got)
+        # дедлайн 120 с плюс не больше пары повисших запросов
+        assert got["now"] <= 140000, (name, got)
+
+
+# Свежее окно «Обновления» после неудачного самообновления: настоящие renderHubRow и
+# updateCompanionActions на элементах с начальными атрибутами из index.html.
+def _window_elements(html: str) -> dict:
+    from html.parser import HTMLParser
+    found, stack = {}, []
+
+    class Parser(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            ident = attrs.get("id")
+            if ident:
+                found[ident] = {"hidden": "hidden" in attrs, "parents": [i for _, i in stack if i],
+                                "action": attrs.get("data-companion-action")}
+            if tag not in ("input", "br", "img", "meta", "link", "hr"):
+                stack.append((tag, ident))
+
+        def handle_endtag(self, tag):
+            for index in range(len(stack) - 1, -1, -1):
+                if stack[index][0] == tag:
+                    del stack[index:]
+                    break
+
+    Parser().feed(html)
+    return found
+
+
+@pytest.mark.skipif(__import__("shutil").which("node") is None,
+                    reason="node недоступен в этой среде")
+def test_updates_window_shows_failure_and_disables_install_via_node(tmp_path):
+    """Отказ виден в свежем окне, «Установить» диспетчера неактивна; успех — наоборот."""
+    import shutil
+    import subprocess
+    js = _read_js()
+    elements = _window_elements(_read("index.html"))
+    functions = "\n".join(_extract_function(js, n) for n in (
+        "hubBlock", "hubIsFrozen", "hubVersionLabel", "setChip", "setDetail", "parseVersion",
+        "compareVersions", "isNewerVersion", "hubSelfUpdateWaiting", "hubSelfUpdatePhase",
+        "renderHubRow", "updateCompanionActions"))
+    hub = {"frozen": True, "current": "0.12.38", "known_latest": "0.12.39",
+           "staged": {"version": "0.12.39"}, "update_available": True, "status": "ok"}
+    failed = dict(hub, self_update_outcome={"rc": 2, "reason": "нет прав"},
+                  self_update_launched={"pid": 5, "version": "0.12.39", "log": "h.log"})
+    script = f'''
+const elements = {json.dumps(elements)};
+let nodes = {{}}, companionBusy = false, hubVersion = "0.12.38";
+const byId = (id) => {{
+  if (!elements[id]) return null;
+  return nodes[id] || (nodes[id] = {{ hidden: elements[id].hidden, disabled: false, title: "",
+    textContent: "", dataset: {{ companionAction: elements[id].action }}, removeAttribute() {{}} }});
+}};
+const document = {{ querySelectorAll: () =>
+  Object.keys(elements).filter((id) => elements[id].action).map(byId) }};
+const updatesLocked = () => false;
+const COMPANION_DISABLED_REASON = "", actionUnavailableReason = () => "";
+{functions}
+const render = (hub) => {{
+  nodes = {{}};
+  const status = {{ hub, actions: {{ apply_hub: true, stage_installer: true }} }};
+  renderHubRow(status); updateCompanionActions(status);
+  return {{ fail: !byId("upd-hub-selfupdate-fail").hidden,
+    more: byId("upd-hub-selfupdate-fail-more").textContent,
+    installer: !byId("upd-hub-installer-btn").hidden && !byId("upd-hub-installer-btn").disabled,
+    apply: !byId("upd-hub-apply-btn").hidden, disabled: byId("upd-hub-apply-btn").disabled }};
+}};
+console.log(JSON.stringify([render({json.dumps(failed, ensure_ascii=False)}), render({json.dumps(hub)})]));
+'''
+    path = tmp_path / "window.js"
+    path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([shutil.which("node"), str(path)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    failed_view, clean_view = json.loads(proc.stdout)
+
+    assert failed_view == {"fail": True, "more": "нет прав. Журнал: h.log", "installer": True,
+                           "apply": True, "disabled": True}
+    assert clean_view["fail"] is False and clean_view["disabled"] is False
+    # Блок не спрятан внутри строк редакций: их переключают по сводке лицензии.
+    parents = elements["upd-hub-selfupdate-fail"]["parents"]
+    assert "updates-overlay" in parents
+    assert not {"upd-paid-rows", "upd-free-rows"} & set(parents)
 
 
 # ======================================================================================

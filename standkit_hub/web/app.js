@@ -4163,15 +4163,21 @@
 
   /** Опрос хаба ТОЛЬКО cookie сессии, без заголовка токена этой вкладки: после
    * перезапуска токен вкладки устарел, а cookie мог уже обновить новый процесс,
-   * открывший дашборд в новой вкладке. "ok" | "unauthorized" | "down". */
+   * открывший дашборд в новой вкладке. "ok" | "unauthorized" | "down".
+   * Без предела ожидания принятое, но неотвеченное соединение держало бы оверлей вечно. */
   async function probeHubByCookie() {
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), HUB_FETCH_TIMEOUT_MS);
     try {
-      const resp = await fetch("/api/version", { credentials: "same-origin", cache: "no-store" });
+      const resp = await fetch("/api/version",
+        { credentials: "same-origin", cache: "no-store", signal: abort.signal });
       if (resp.ok) return "ok";
       if (resp.status === 401) return "unauthorized";
       return "down";
     } catch (e) {
       return "down";
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -4277,6 +4283,7 @@
 
   const HUB_SELF_UPDATE_WAIT_MS = 120000; // 2 минуты: копирование exe + запуск
   const HUB_SELF_UPDATE_POLL_MS = 1500;
+  const HUB_FETCH_TIMEOUT_MS = 5000; // предел одного опроса диспетчера
 
   const HUB_UPDATE_PENDING_KEY = "standkit-hub-update-pending";
   const HUB_SHORTCUT_HINT = "ярлыком «BPMkit — диспетчер стендов»";
@@ -4296,8 +4303,11 @@
     const unknown = { state: "unknown", reason: "" };
     const ticket = (launch && launch.outcome_ticket) || "";
     if (!ticket) return unknown;
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), HUB_FETCH_TIMEOUT_MS);
     try {
       const resp = await fetch("/api/hub/self-update-outcome", {
+        signal: abort.signal,
         credentials: "same-origin",
         cache: "no-store",
         headers: { "X-Standkit-Update-Ticket": ticket },
@@ -4308,6 +4318,8 @@
       return { state: data.state, reason: String(data.reason || "") };
     } catch (e) {
       return unknown;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -4354,24 +4366,28 @@
     rememberPendingHubUpdate();
     const deadline = Date.now() + HUB_SELF_UPDATE_WAIT_MS;
     let unauthorizedSince = 0;
+    let downStreak = 0;
     let wentDown = false;
     let outcome = { state: "unknown", reason: "" };
     while (Date.now() < deadline) {
       await sleep(HUB_SELF_UPDATE_POLL_MS);
       const probe = await probeHubByCookie();
       if (probe === "down") {
-        wentDown = true;
+        // Один сорвавшийся опрос — ещё не обрыв: прежний процесс может быть жив.
+        downStreak += 1;
+        if (downStreak >= 2) wentDown = true;
         continue;
       }
+      downStreak = 0;
       // Ответ сервера — ещё не успех: первые секунды отвечает ПРЕЖНИЙ процесс, а после
       // отказа помощник поднимает прежнюю версию. Судим по исходу помощника.
       outcome = await readHubUpdateOutcome(launch);
       if (outcome.state === "failed") break;
       if (probe === "ok") {
         // Перезагрузка — только на новый живой процесс: его подтверждает исход «ok»
-        // (новая версия) либо уже виденный обрыв связи. Что именно поменялось,
-        // после перезагрузки скажет reportHubUpdateOutcome.
-        if (outcome.state === "ok" || wentDown) {
+        // (новая версия), а если исход узнать нельзя — виденный обрыв связи. Пока
+        // исход «pending», помощник не отчитался, и отвечать может прежний процесс.
+        if (outcome.state === "ok" || (outcome.state === "unknown" && wentDown)) {
           window.location.reload();
           return;
         }
