@@ -4239,6 +4239,12 @@
           const st = await apiGet("/api/companion/status");
           const launched = installerBlock(st).launched;
           if (launched && launched.needs_admin) {
+            // установки не было: после перезапуска с правами не подводить ей итог.
+            try {
+              sessionStorage.removeItem(INSTALL_PENDING_KEY);
+            } catch (e) {
+              // хранилище запрещено — записи там и нет
+            }
             showInstallOverlay(
               "Обновление не установлено: нужны права администратора.",
               "Перезапустите диспетчер с правами и нажмите «Установить» ещё раз.",

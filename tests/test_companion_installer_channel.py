@@ -302,7 +302,7 @@ def test_apply_installer_passes_swapbusy_only_when_asked(env, monkeypatch, swap_
     assert state.releases["installer_launched"]["swap_busy"] is swap_busy
 
 def test_apply_installer_over_machine_install_keeps_all_users_mode(env, monkeypatch, tmp_path):
-    """GAP-1778: повышенный диспетчер над установкой «для всех» передаёт /ALLUSERS (тихий
+    """Повышенный диспетчер над установкой «для всех» передаёт /ALLUSERS (тихий
     запуск иначе пошёл бы «для меня» и отказал), без прав -- нет (иначе UAC из тихого
     режима); отказ BPMKIT_NEEDS_ADMIN виден в статусе после выхода установщика."""
     state, ctx = env

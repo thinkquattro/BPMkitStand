@@ -88,6 +88,7 @@ from standkit import __version__ as _standkit_version
 from standkit.registry import bpmkit_config_dir
 from standkit.platform import (ProcessError, independent_child_env, is_alive, is_elevated,
                               spawn_hidden)
+from standkit_hub import installed_exe as _installed_exe
 
 from . import fsutil, mcp_mutex, signature
 from .backend import CONTENT_PREFIX
@@ -2153,8 +2154,7 @@ def apply_installer(state, ctx, *, target: Optional[str] = None,
         # Тихий запуск без ключа режима всегда «для меня», даже у повышенного процесса, и
         # поверх установки «для всех» отказывает. Без прав ключ не передаём: он поднял бы UAC.
         if is_elevated() is True:
-            from standkit_hub import installed_exe
-            if installed_exe.is_machine_install_only():
+            if _installed_exe.is_machine_install_only():
                 argv.append("/ALLUSERS")
         # Установщик переживает вызывающего (CLI BPMkit выходит сразу после запуска) и
         # сам зовёт `bpmkit.exe setup …`: переменные загрузчика PyInstaller frozen-родителя

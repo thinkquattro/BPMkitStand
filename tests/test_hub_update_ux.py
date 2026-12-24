@@ -717,7 +717,7 @@ def test_updates_elevation_warning_only_when_install_needs_admin_via_node(tmp_pa
 
 @pytest.mark.skipif(NODE_BIN is None, reason="node недоступен в этой среде")
 def test_refused_manual_install_shows_elevation_warning_via_node(tmp_path):
-    """GAP-1778: отказ из-за прав (установка MCP: сразу или по журналу установщика;
+    """Отказ из-за прав (установка MCP: сразу или по журналу установщика;
     самообновление диспетчера) даёт причину и кнопку перезапуска с правами."""
     import subprocess
     js = _read_js()
@@ -745,6 +745,8 @@ def test_refused_manual_install_shows_elevation_warning_via_node(tmp_path):
         "const showInstallOverlay = (...a) => { overlay = a; }, hideInstallOverlay = () => {};",
         "const closeUpdatesDialog = () => { hubRestarting++; }, openUpdatesDialog = () => {};",
         "const restartElevatedFlow = () => { restarted++; };",
+        "const INSTALL_PENDING_KEY = 'pending', removed = [];",
+        "const sessionStorage = {removeItem: (k) => removed.push(k)};",
         "(async () => { const out = [];",
         "  for (kind of ['local_io', 'elevation_required']) {",
         "    await installUpdateFlow({}); out.push(!banner.hidden); }",
@@ -752,14 +754,14 @@ def test_refused_manual_install_shows_elevation_warning_via_node(tmp_path):
         "  await applyHubFlow({}); out.push(!banner.hidden, hubRestarting);",
         "  banner.hidden = true; lastElevationData.install_needs_admin = false;",
         "  await waitForInstallerRestart({}); out.push(overlay[0].includes('права администратора'));",
-        "  overlay[4](); out.push(!banner.hidden, restarted);",
+        "  overlay[4](); out.push(!banner.hidden, restarted, removed.join());",
         "  console.log(JSON.stringify(out)); })();"])
     path = tmp_path / "refused_install.js"
     path.write_text(script, encoding="utf-8")
     proc = subprocess.run([NODE_BIN, str(path)], capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=30)
     assert proc.returncode == 0, proc.stderr
-    assert json.loads(proc.stdout) == [False, True, True, 0, True, True, 1]
+    assert json.loads(proc.stdout) == [False, True, True, 0, True, True, 1, 'pending']
 
 
 def test_install_needs_admin_follows_install_dir_write_access(tmp_path, monkeypatch):
