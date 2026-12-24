@@ -2000,11 +2000,20 @@ def _launched_recently(launched_at, now_iso: Optional[str]) -> bool:
     return 0 <= (now - started).total_seconds() <= INSTALLER_RUNNING_WINDOW_SEC
 
 
+def _repair_pending(state, version: str) -> bool:
+    """Задание «поставить `version` заново» (`auto_repair`) ещё не выполнено."""
+    repair = state.releases.get("auto_repair")
+    target = str((repair if isinstance(repair, dict) else {}).get("version") or "").strip()
+    return is_numeric_version(target) and compare_versions(target, version) == 0
+
+
 def prune_stale_installer_staged(state, ctx) -> bool:
     """Снять `installer_staged`, если его версия не новее установленной, и удалить файл
     стейджинга. Без этого после установки запись жила вечно, и сервер на каждом выходе
     MCP запускал «триггер выхода» ради уже установленной версии. Установленная версия —
     `_current_version` (состояние канала либо `manifest.json` поставки, что новее).
+    Не снимается установщик версии, которую автоматика ремонтирует (`auto_repair`):
+    после обрыва `manifest.json` может быть уже новым, а поставка — неполной.
     Возвращает `True`, если запись снята."""
     rel = state.releases
     record = rel.get("installer_staged")
@@ -2018,6 +2027,8 @@ def prune_stale_installer_staged(state, ctx) -> bool:
         return False
     if (record.get("for_hub") and compare_versions(version, installed) == 0
             and hub_repair_needed(state)):
+        return False
+    if _repair_pending(state, version) and compare_versions(version, installed) == 0:
         return False
     path = str(record.get("path") or "")
     if path:
