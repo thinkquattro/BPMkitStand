@@ -201,7 +201,8 @@ def _cmd_sync(args) -> int:
 
 
 def _cmd_check_update(args) -> int:
-    result = build_runner(_config_path(args)).run_action("check_update")
+    runner = build_runner(_config_path(args))
+    result = runner.run_action("check_update")
     if result.get("available"):
         _out(f"Доступно обновление: {result.get('latest') or 'latest'} "
              f"(установлена {result.get('current') or 'неизвестно'})")
@@ -210,6 +211,14 @@ def _cmd_check_update(args) -> int:
                  "обновление не будет скачано.")
     else:
         _out(f"Обновления нет. Установлена версия: {result.get('current') or 'неизвестно'}")
+    if result.get("staging"):
+        # Скачивание уходит в фоновый поток: без ожидания выход из процесса оборвал бы его.
+        done = runner.wait_background_stage(None) or {}
+        error = done.get("error")
+        if error:
+            _out(f"Скачать не удалось: {error.get('message') or error.get('detail') or error.get('kind')}")
+        else:
+            _out("Версия скачана и проверена.")
     return 0
 
 
