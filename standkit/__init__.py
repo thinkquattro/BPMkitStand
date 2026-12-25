@@ -6,6 +6,6 @@ standkit — свободное (MIT) ядро управления жизнен
 и docs/ARCHITECTURE.md в корне репозитория.
 """
 
-__version__ = "0.12.48"
+__version__ = "0.12.49"
 
 __all__ = ["__version__"]
