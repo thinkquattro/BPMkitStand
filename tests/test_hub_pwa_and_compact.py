@@ -346,3 +346,34 @@ class TestGap1048TransportColumnWraps:
         assert "function transportParts(kind, host)" in js
         assert 'class="transport-host">${escapeHtml(host)}' in js
         assert 'class="transport-badge"' in js
+
+
+def test_transport_cell_of_server_stand_shows_server_address_not_local(tmp_path):
+    """Ячейка «Расположение» записи transport=server: Server и хост из server_url, не «локальный»."""
+    import json
+    import shutil
+    import subprocess
+
+    from tests.test_gap604_updates_badge import _extract_function
+
+    node = shutil.which("node")
+    if node is None:
+        import pytest
+        pytest.skip("node недоступен в этой среде")
+    js = _read_web("app.js")
+    # escapeHtml в браузере работает через DOM -- здесь его заменяет строковая заглушка.
+    script = "const escapeHtml = (t) => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;');\n"
+    script += "\n".join(_extract_function(js, name)
+                        for name in ("escapeAttr", "hostOf", "transportParts", "transportCell"))
+    row = {"transport": "server", "server_url": "https://srv.example.test:8443/bpmkit"}
+    script += "\nconsole.log(JSON.stringify(transportCell(" + json.dumps(row) + ")));"
+    path = tmp_path / "transport_cell.js"
+    path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([node, str(path)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    cell = json.loads(proc.stdout)
+    assert '<span class="transport-kind">через Server</span>' in cell
+    assert '<span class="transport-host">srv.example.test</span>' in cell
+    assert "Тип: server" in cell and row["server_url"] in cell
+    assert "local" not in cell and "локальный" not in cell
