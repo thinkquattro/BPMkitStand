@@ -111,7 +111,7 @@ from typing import Optional
 from standkit.platform import is_alive
 from standkit.tempfiles import EXCLUSIVE_ATTEMPTS, create_exclusive
 
-from . import fsutil, mcp_mutex, releases
+from . import fsutil, mcp_mutex, releases, staging
 from .errors import ChannelError, CompanionError
 from .state import utc_now_iso
 
@@ -1266,7 +1266,9 @@ def _stage_artifact(client, state, ctx, check: dict, version: str) -> dict:
     if staged and _same_version(staged.get("version"), version):
         return _artifact("installer", staged, reused=True)
     try:
-        record = releases.stage_installer(client, state, ctx, target)
+        with staging.tracking(state.path, "installer", version) as settle:
+            record = releases.stage_installer(client, state, ctx, target)
+            settle(record)
         return _artifact("installer", record, reused=False)
     except ChannelError as exc:
         if exc.kind != "installer_not_available":
@@ -1280,7 +1282,8 @@ def _stage_artifact(client, state, ctx, check: dict, version: str) -> dict:
     if staged_exe and _same_version(staged_exe.get("version"), version):
         return _artifact("exe", staged_exe, reused=True)
     exe_target = target if target != "latest" else (check.get("target") or "latest")
-    record = releases.stage(client, state, ctx, exe_target)
+    with staging.tracking(state.path, "release", version):
+        record = releases.stage(client, state, ctx, exe_target)
     return _artifact("exe", record, reused=False)
 
 

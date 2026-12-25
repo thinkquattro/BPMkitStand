@@ -79,7 +79,7 @@ from typing import Callable, Optional
 from standkit import __version__ as _hub_version
 
 from . import (__version__, autoupdate, candidates, context, cookbook, hub_channel,
-              mcp_runtime, patterns, releases, revocations, skills_channel, tick_memory)
+              mcp_runtime, patterns, releases, revocations, skills_channel, staging, tick_memory)
 from .backend import BackendClient
 from .errors import ChannelError, CompanionError, ContextUnavailable, NotModified
 from .state import SHARED_KEYS, STATE_FILE_NAME, CompanionState, index_sync_summary
@@ -97,15 +97,8 @@ __all__ = [
     "auto_blocked_versions",
 ]
 
-#: Фоновая подготовка найденной версии: «Проверить обновления» только
-#: проверяет, скачивание уходит в поток. Запись живёт на модуле, а не на раннере: хаб бывает
-#: и с планировщиком, и с одноразовым раннером, а окно спрашивает статус у любого из них.
-#: Ключ — путь файла состояния.
-_BG_STAGE: dict = {}
-_BG_STAGE_GUARD = threading.Lock()
-
-#: Действия, которые не стартуют второй раз, пока фоновая подготовка идёт.
-_STAGING_ACTIONS = ("check_update", "stage_update", "stage_installer")
+#: Как часто действие, ждущее замок прогонов, проверяет, не началось ли скачивание.
+LOCK_POLL_SEC = 0.2
 
 #: Имена циклов. Совпадают с именами секций состояния (`state.py`) и полей настроек
 #: (`CompanionSettings`) — это не совпадение, а контракт: `getattr(settings, cycle)` и
@@ -819,13 +812,17 @@ class CompanionRunner:
             auto = autoupdate.execute(self._state, session, settings, trigger="hub",
                                       check=check)
         elif mode == "notify" and check.get("available"):
+            wanted = str(check.get("latest") or check.get("target") or "")
             if not check.get("requires_installer"):
-                staged = releases.stage(session.client, self._state, session.ctx,
-                                        check.get("target") or "latest")
+                with self._tracking("release", wanted):
+                    staged = releases.stage(session.client, self._state, session.ctx,
+                                            check.get("target") or "latest")
             else:
                 # версия ставится установщиком — заранее скачиваем и проверяем ЕГО
                 # (не запускаем: в режиме `notify` запуск — только кнопкой человека).
-                installer = self._stage_installer_quietly(session, check)
+                with self._tracking("installer", wanted) as settle:
+                    installer = self._stage_installer_quietly(session, check)
+                    settle(installer)
         return {"check": check, "staged": staged, "installer": installer, "auto": auto,
                 "hub": self._check_hub_quietly(session),
                 "cookbook": self._sync_cookbook(session),
@@ -853,14 +850,19 @@ class CompanionRunner:
 
     # -- фоновая подготовка найденной версии -------------------------
     def background_stage(self) -> Optional[dict]:
-        """Снимок фоновой подготовки либо `None`, если её не было с запуска процесса.
+        """Снимок идущего (или последнего) скачивания либо `None` (см. `staging`).
 
-        Ключи: `running`, `kind` (`release`/`installer`), `version`, `started_at`,
-        `finished_at`, `error` (типизированная ошибка канала или `None`). Замка прогонов
-        не берёт: статус обязан отвечать мгновенно, пока идёт скачивание."""
-        with _BG_STAGE_GUARD:
-            info = _BG_STAGE.get(str(self.state_path))
-            return dict(info) if info else None
+        Замка прогонов не берёт: статус обязан отвечать мгновенно, пока идёт скачивание."""
+        return staging.snapshot(self.state_path)
+
+    def _tracking(self, kind: str, version: str):
+        return staging.tracking(self.state_path, kind, version, self._wallclock)
+
+    def _staging_reply(self) -> Optional[dict]:
+        running = staging.snapshot(self.state_path)
+        if running and running.get("running"):
+            return {"reason": "staging_in_progress", "staging": running}
+        return None
 
     def wait_background_stage(self, timeout: float = 30.0) -> Optional[dict]:
         """Дождаться конца фоновой подготовки (CLI и тесты; окно не ждёт)."""
@@ -872,14 +874,9 @@ class CompanionRunner:
     def _start_background_stage(self, session, check: dict) -> dict:
         wanted = str(check.get("latest") or check.get("target") or "")
         kind = "installer" if check.get("requires_installer") else "release"
-        key = str(self.state_path)
-        with _BG_STAGE_GUARD:
-            current = _BG_STAGE.get(key)
-            if current and current.get("running"):
-                return dict(current)
-            info = {"running": True, "kind": kind, "version": wanted,
-                    "started_at": self._wallclock(), "finished_at": None, "error": None}
-            _BG_STAGE[key] = info
+        info = staging.begin(self.state_path, kind, wanted, self._wallclock())
+        if info is None:
+            return staging.snapshot(self.state_path)
         thread = threading.Thread(target=self._background_stage_job,
                                   args=(session, check, info, kind),
                                   name="companion-bg-stage", daemon=True)
@@ -906,10 +903,8 @@ class CompanionRunner:
         except Exception as exc:  # noqa: BLE001 - фоновый поток не имеет права умереть молча
             error = {"kind": "unknown", "detail": f"{type(exc).__name__}: {exc}"}
         finally:
-            with _BG_STAGE_GUARD:
-                info["error"] = error
-                info["finished_at"] = self._wallclock()
-                info["running"] = False
+            info["error"] = error
+            staging.finish(self.state_path, info, self._wallclock())
             self._save_state()
 
     def _stage_installer_quietly(self, session, check: dict) -> Optional[dict]:
@@ -1249,136 +1244,154 @@ class CompanionRunner:
         """
         if action not in ACTIONS:
             raise ValueError(f"неизвестное действие канала: {action!r}")
-        if action in _STAGING_ACTIONS:
-            # Скачивание уже идёт в фоне: не ждём замок прогонов (он занят самим
-            # скачиванием) и не запускаем второе — окно получает ответ сразу и показывает ход.
-            running = self.background_stage()
-            if running and running.get("running"):
-                return {"reason": "staging_in_progress", "staging": running}
+        # Идёт скачивание (фон, плановый цикл, `auto`, кнопка «Скачать») — оно держит замок
+        # прогонов, поэтому действие отвечает сразу, а окно показывает ход. `auto_update` —
+        # вход задачи Планировщика без человека: он по-прежнему ждёт своей очереди.
         settings = self.settings()
-        with self._run_lock:
-            # Общие ключи состояния — с диска: действие человека (откат, установка) должно
-            # видеть, что уже сделал CLI из задачи Планировщика.
-            self._sync_auto_state()
-            if action == "auto_update":
-                return self._auto_update(settings, trigger=str(trigger or "manual"))
-            if action == "clear_bad_versions":
-                return autoupdate.clear_bad_versions(self._state, version=version)
-            if action == "apply_update":
-                if releases.staged_info(self._state) is None:
-                    raise ChannelError(
-                        "Подготовленного обновления нет — сначала выполните подготовку",
-                        kind="nothing_staged")
-                return releases.apply_staged(self._state, self._session(settings).ctx)
-            if action == "rollback":
-                if not (self._state.releases.get("history") or []):
-                    raise ChannelError(
-                        "Откатываться не на что: канал ещё не применял обновлений",
-                        kind="nothing_to_rollback")
-                return releases.rollback(self._state, self._session(settings).ctx,
-                                         version=version)
-            if action == "apply_installer":
-                # «Установить обновление» — ЗАПУСК подготовленного установщика
-                #. Сперва «есть ли что ставить», потом контекст — тот
-                # же порядок, что у `apply_update`.
-                if releases.installer_status(self._state)["staged"] is None:
-                    raise ChannelError(
-                        "Подготовленного установщика нет — сначала нажмите «Проверить "
-                        "обновления» (или «Скачать установщик»)",
-                        kind="nothing_staged")
-                return releases.apply_installer(self._state, self._session(settings).ctx,
-                                                target=version)
-            if action == "apply_hub":
-                # тот же порядок, что apply_installer — «есть ли что
-                # применять» раньше контекста лицензии.
-                if hub_channel.staged_hub_info(self._state) is None:
-                    raise ChannelError(
-                        "Подготовленного диспетчера нет — сначала нажмите «Проверить "
-                        "обновления диспетчера»",
-                        kind="nothing_staged")
-                return hub_channel.apply_self_update(self._state, self._session(settings).ctx)
-            if action == "apply_skills":
-                if skills_channel.staged_skills_info(self._state) is None:
-                    raise ChannelError(
-                        "Подготовленных скиллов/плагина нет — сначала нажмите "
-                        "«Проверить обновления скиллов»",
-                        kind="nothing_staged")
-                return skills_channel.apply_skills(self._state, self._session(settings).ctx)
-            if action == "check_hub" and not hub_channel.is_frozen_hub():
-                # pip-режим проверяется через PyPI, БЕЗ лицензионного
-                # конверта — резолв контекста (запуск CLI) здесь только лишний
-                # процесс. exe-режим по-прежнему идёт общим путём ниже (сессия).
-                return hub_channel.check_hub_pypi(self._state)
-            session = self._session(settings)
-            if action == "check_hub":
-                return hub_channel.check_hub(session.client, self._state, version or "latest")
-            if action == "stage_hub":
+        if action == "auto_update":
+            self._run_lock.acquire()
+        else:
+            while True:
+                reply = self._staging_reply()
+                if reply is not None:
+                    return reply
+                if self._run_lock.acquire(timeout=LOCK_POLL_SEC):
+                    break
+        try:
+            return self._run_action_locked(action, settings, version=version, trigger=trigger)
+        finally:
+            self._run_lock.release()
+
+    def _run_action_locked(self, action: str, settings, *, version: Optional[str],
+                           trigger: Optional[str]) -> dict:
+        # Общие ключи состояния — с диска: действие человека (откат, установка) должно
+        # видеть, что уже сделал CLI из задачи Планировщика.
+        self._sync_auto_state()
+        if action == "auto_update":
+            return self._auto_update(settings, trigger=str(trigger or "manual"))
+        if action == "clear_bad_versions":
+            return autoupdate.clear_bad_versions(self._state, version=version)
+        if action == "apply_update":
+            if releases.staged_info(self._state) is None:
+                raise ChannelError(
+                    "Подготовленного обновления нет — сначала выполните подготовку",
+                    kind="nothing_staged")
+            return releases.apply_staged(self._state, self._session(settings).ctx)
+        if action == "rollback":
+            if not (self._state.releases.get("history") or []):
+                raise ChannelError(
+                    "Откатываться не на что: канал ещё не применял обновлений",
+                    kind="nothing_to_rollback")
+            return releases.rollback(self._state, self._session(settings).ctx,
+                                     version=version)
+        if action == "apply_installer":
+            # «Установить обновление» — ЗАПУСК подготовленного установщика
+            #. Сперва «есть ли что ставить», потом контекст — тот
+            # же порядок, что у `apply_update`.
+            if releases.installer_status(self._state)["staged"] is None:
+                raise ChannelError(
+                    "Подготовленного установщика нет — сначала нажмите «Проверить "
+                    "обновления» (или «Скачать установщик»)",
+                    kind="nothing_staged")
+            return releases.apply_installer(self._state, self._session(settings).ctx,
+                                            target=version)
+        if action == "apply_hub":
+            # тот же порядок, что apply_installer — «есть ли что
+            # применять» раньше контекста лицензии.
+            if hub_channel.staged_hub_info(self._state) is None:
+                raise ChannelError(
+                    "Подготовленного диспетчера нет — сначала нажмите «Проверить "
+                    "обновления диспетчера»",
+                    kind="nothing_staged")
+            return hub_channel.apply_self_update(self._state, self._session(settings).ctx)
+        if action == "apply_skills":
+            if skills_channel.staged_skills_info(self._state) is None:
+                raise ChannelError(
+                    "Подготовленных скиллов/плагина нет — сначала нажмите "
+                    "«Проверить обновления скиллов»",
+                    kind="nothing_staged")
+            return skills_channel.apply_skills(self._state, self._session(settings).ctx)
+        if action == "check_hub" and not hub_channel.is_frozen_hub():
+            # pip-режим проверяется через PyPI, БЕЗ лицензионного
+            # конверта — резолв контекста (запуск CLI) здесь только лишний
+            # процесс. exe-режим по-прежнему идёт общим путём ниже (сессия).
+            return hub_channel.check_hub_pypi(self._state)
+        session = self._session(settings)
+        if action == "check_hub":
+            return hub_channel.check_hub(session.client, self._state, version or "latest")
+        if action == "stage_hub":
+            with self._tracking("hub", "" if not version or version == "latest" else version):
                 return hub_channel.stage_hub(session.client, self._state, session.ctx,
                                              version or "latest")
-            if action == "check_skills":
-                result = skills_channel.check_skills(session.client, self._state, session.ctx,
-                                                     version or "latest")
-                # Полный детект клиентов (CLI `setup detect-clients`) — только по
-                # ЭТОМУ явному действию, не по пассивному опросу status() (см.
-                # докстринг `skills_channel.install_summary_lite`).
-                try:
-                    result["install"] = skills_channel.install_summary(session.ctx)
-                except Exception:  # noqa: BLE001 - проверка не должна упасть из-за детекта
-                    result["install"] = None
-                return result
-            if action == "stage_skills":
+        if action == "check_skills":
+            result = skills_channel.check_skills(session.client, self._state, session.ctx,
+                                                 version or "latest")
+            # Полный детект клиентов (CLI `setup detect-clients`) — только по
+            # ЭТОМУ явному действию, не по пассивному опросу status() (см.
+            # докстринг `skills_channel.install_summary_lite`).
+            try:
+                result["install"] = skills_channel.install_summary(session.ctx)
+            except Exception:  # noqa: BLE001 - проверка не должна упасть из-за детекта
+                result["install"] = None
+            return result
+        if action == "stage_skills":
+            with self._tracking("skills", "" if not version or version == "latest" else version):
                 return skills_channel.stage_skills(session.client, self._state, session.ctx,
                                                    version or "latest")
-            if action == "stage_installer":
-                return releases.stage_installer(session.client, self._state, session.ctx,
-                                                version or "latest")
-            if action == "sync_patterns":
-                result = patterns.sync(session.client, self._state, session.ctx, settings)
-                if isinstance(result, dict):
-                    result["stats"] = self._stats_with_session(session)
-                    result["cookbook"] = self._sync_cookbook(session)
-                return result
-            if action == "check_update":
-                # «Проверить обновление» = проверка И подготовка найденного.
-                # Два раздельных нажатия («проверить», потом «подготовить») были чистой
-                # церемонией: ни одно из них не подменяет бинарь — скачанный файл лежит в
-                # стейджинге до явного «Применить» (SECURITY.md §4.1). Отдельное действие
-                # `stage_update` остаётся рабочим: им адресуются к КОНКРЕТНОЙ версии.
-                #
-                # найденную версию с `requires_installer` эта опортунистическая
-                # подготовка тоже пропускает — БЕЗ исключения, тем же способом, что и
-                # планировщик (`_run_releases`). Причина та же: «Проверить обновление» —
-                # это в первую очередь ПРОВЕРКА, и её результат (номер новой версии, нотсы)
-                # обязан дойти до человека, а не потеряться за отказом попутного стейджа.
-                # Явное `stage_update`/`apply_update` эту же версию по-прежнему отклонит
-                # typed-ошибкой — см. `releases.stage`/`releases.apply_staged`.
-                #
-                # подготовка найденной версии (релиз или установщик, до
-                # сотен МБ) идёт в ФОНОВОМ потоке, а не внутри этого запроса. Запрос
-                # возвращает итог проверки сразу; ход и исход скачивания — в `staging`
-                # результата и в `status()["staging"]`, окно показывает их и не держит
-                # кнопки. Версия, которую ставит установщик, готовит ЕГО (кнопка
-                # «Установить обновление» становится доступна без второго нажатия).
-                check = releases.check(session.client, self._state, session.ctx)
-                staging = None
-                if check.get("available"):
-                    staging = self._start_background_stage(session, check)
-                result = dict(check)
-                result["staged"] = None
-                result["installer"] = None
-                result["staging"] = staging
+        if action == "stage_installer":
+            with self._tracking("installer", "" if not version or version == "latest" else version) as settle:
+                record = releases.stage_installer(session.client, self._state, session.ctx,
+                                                  version or "latest")
+                settle(record)
+                return record
+        if action == "sync_patterns":
+            result = patterns.sync(session.client, self._state, session.ctx, settings)
+            if isinstance(result, dict):
+                result["stats"] = self._stats_with_session(session)
                 result["cookbook"] = self._sync_cookbook(session)
-                result["hub"] = self._check_hub_quietly(session)
-                # «Проверить» в окне «Обновления» заодно сверяет индекс паттернов с
-                # сервером (и докачивает его при расхождении) и обновляет счётчик. Это
-                # делается в ФОНЕ (`patterns_stats(force=True)`): докачка индекса не
-                # должна держать кнопку; окно перечитывает статус по `refreshing`.
-                result["patterns"] = self.patterns_stats(force=True)
-                return result
-            if action == "stage_update":
+            return result
+        if action == "check_update":
+            # «Проверить обновление» = проверка И подготовка найденного.
+            # Два раздельных нажатия («проверить», потом «подготовить») были чистой
+            # церемонией: ни одно из них не подменяет бинарь — скачанный файл лежит в
+            # стейджинге до явного «Применить» (SECURITY.md §4.1). Отдельное действие
+            # `stage_update` остаётся рабочим: им адресуются к КОНКРЕТНОЙ версии.
+            #
+            # найденную версию с `requires_installer` эта опортунистическая
+            # подготовка тоже пропускает — БЕЗ исключения, тем же способом, что и
+            # планировщик (`_run_releases`). Причина та же: «Проверить обновление» —
+            # это в первую очередь ПРОВЕРКА, и её результат (номер новой версии, нотсы)
+            # обязан дойти до человека, а не потеряться за отказом попутного стейджа.
+            # Явное `stage_update`/`apply_update` эту же версию по-прежнему отклонит
+            # typed-ошибкой — см. `releases.stage`/`releases.apply_staged`.
+            #
+            # подготовка найденной версии (релиз или установщик, до
+            # сотен МБ) идёт в ФОНОВОМ потоке, а не внутри этого запроса. Запрос
+            # возвращает итог проверки сразу; ход и исход скачивания — в `staging`
+            # результата и в `status()["staging"]`, окно показывает их и не держит
+            # кнопки. Версия, которую ставит установщик, готовит ЕГО (кнопка
+            # «Установить обновление» становится доступна без второго нажатия).
+            check = releases.check(session.client, self._state, session.ctx)
+            started = None
+            if check.get("available"):
+                started = self._start_background_stage(session, check)
+            result = dict(check)
+            result["staged"] = None
+            result["installer"] = None
+            result["staging"] = started
+            result["cookbook"] = self._sync_cookbook(session)
+            result["hub"] = self._check_hub_quietly(session)
+            # «Проверить» в окне «Обновления» заодно сверяет индекс паттернов с
+            # сервером (и докачивает его при расхождении) и обновляет счётчик. Это
+            # делается в ФОНЕ (`patterns_stats(force=True)`): докачка индекса не
+            # должна держать кнопку; окно перечитывает статус по `refreshing`.
+            result["patterns"] = self.patterns_stats(force=True)
+            return result
+        if action == "stage_update":
+            with self._tracking("release", "" if not version or version == "latest" else version):
                 return releases.stage(session.client, self._state, session.ctx,
                                       version or "latest")
-            return revocations.refresh(session.client, self._state, session.ctx)
+        return revocations.refresh(session.client, self._state, session.ctx)
 
     @staticmethod
     def _require_cycle(cycle: str) -> str:
