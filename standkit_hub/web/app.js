@@ -4313,6 +4313,7 @@
   const HUB_SELF_UPDATE_WAIT_MS = 120000; // 2 минуты: копирование exe + запуск
   const HUB_SELF_UPDATE_POLL_MS = 1500;
   const HUB_FETCH_TIMEOUT_MS = 5000; // предел одного опроса диспетчера
+  const HUB_APPLY_WAIT_MS = 60000; // предел ответа apply-hub: сервер до ответа проверяет подпись exe
 
   const HUB_UPDATE_PENDING_KEY = "standkit-hub-update-pending";
   const HUB_SHORTCUT_HINT = "ярлыком «BPMkit — диспетчер стендов»";
@@ -4495,8 +4496,18 @@
     setButtonBusy(btn, COMPANION_ACTION_BUSY.apply_hub);
     updateCompanionActions(null);
     let launched = null;
+    let waitTimer = null;
     try {
-      const data = await apiSend("POST", COMPANION_ACTION_PATHS.apply_hub, {});
+      // Обрыв ожидания не отменяет запуск помощника на сервере, поэтому исход —
+      // «не подтвердил» с «Проверить», а не отказ.
+      const data = await Promise.race([
+        apiSend("POST", COMPANION_ACTION_PATHS.apply_hub, {}),
+        new Promise((resolve, reject) => {
+          waitTimer = setTimeout(
+            () => reject(new Error(`Нет ответа за ${HUB_APPLY_WAIT_MS / 1000} с`)),
+            HUB_APPLY_WAIT_MS);
+        }),
+      ]);
       launched = (data && data.result) || {};
       if (launched.reason === "staging_in_progress") {
         toast("Скачивание уже идёт — дождитесь завершения и нажмите ещё раз");
@@ -4522,8 +4533,10 @@
         return;
       }
     } finally {
+      clearTimeout(waitTimer);
       companionBusy = false;
       clearButtonBusy(btn);
+      updateCompanionActions(lastCompanionStatus); // разблокировать остальные действия окна
     }
     if (launched && launched.launched) {
       closeUpdatesDialog();
