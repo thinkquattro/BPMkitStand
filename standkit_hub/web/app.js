@@ -5321,7 +5321,8 @@
     // чистая функция `mcpUpdateView`, её же проверяет тест в node.
     const view = mcpUpdateView(status);
     if (installerRequired) {
-      setChip("upd-mcp-chip", "new", `нужен установщик ${latest}`, "");
+      // чип как у соседних строк; про установщик говорят кнопка и серая подпись.
+      setChip("upd-mcp-chip", "new", `доступна ${latest}`, "Обновление — установщиком BPMkit");
     } else if (staged) {
       setChip("upd-mcp-chip", "new", `доступна ${staged}`, "");
     } else if (view.stageState === "error") {
@@ -5349,6 +5350,8 @@
     if (sub) sub.hidden = !hasNew;
     const restartHint = byId("upd-mcp-restart-hint");
     if (restartHint) restartHint.hidden = !hasNew || installerRequired;
+    const installerHint = byId("upd-mcp-installer-hint");
+    if (installerHint) installerHint.hidden = !installerRequired || !!pendingInstaller(status);
 
     const install = byId("upd-install-btn");
     // Пока кнопка занята, её подпись держит setButtonBusy — перерисовка статуса
@@ -5423,7 +5426,7 @@
     const hasNew = isNewerVersion(latest, current);
     // версия с установщиком никогда не станет `staged` (канал её не готовит —
     // см. `renderMcpRow`), но нотсы про НЕЁ пользователю нужны ровно тогда, когда он
-    // читает «нужен установщик»: это ответ на «ради чего идти за установщиком».
+    // видит «ставится установщиком»: это ответ на «ради чего идти за установщиком».
     const installerRequired = hasNew && !!rel.requires_installer;
     const targetVersion = installerRequired ? latest : (staged || current);
     const notesVersion = rel.release_notes_version || "";

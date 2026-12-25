@@ -2699,8 +2699,8 @@ button.help-menu-item {
   border-radius: 10px;
   background: var(--bpmkit-row-hover);
   color: var(--bpmkit-muted);
-  /* длинный чип («нужен установщик X») переносится внутри своей колонки, а не
-     вылезает за край окна. */
+  /* чипы короткие и стоят в одну строку; непредвиденно длинный переносится внутри
+     своей колонки, а не вылезает за край окна. */
   max-width: 100%;
   box-sizing: border-box;
   text-align: center;
@@ -2812,7 +2812,7 @@ button.help-menu-item {
 /* Узкое окно: кнопки и чип — под текстом строки, иначе тексту не остаётся места. */
 @media (max-width: 560px) {
   .upd-row {
-    grid-template-columns: 34px minmax(0, 1fr) auto;
+    grid-template-columns: 34px minmax(0, 1fr) 120px;
   }
 
   .upd-row .upd-main {

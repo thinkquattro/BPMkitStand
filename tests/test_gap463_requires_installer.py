@@ -423,7 +423,10 @@ def test_ui_reads_requires_installer_flag_from_the_snapshot():
 
 def test_ui_shows_distinct_text_for_the_installer_required_state():
     js = (_web_dir() / "app.js").read_text(encoding="utf-8")
-    assert "нужен установщик" in js, "бейдж карточки — не «доступна X» дословно"
+    html = (_web_dir() / "index.html").read_text(encoding="utf-8")
+    assert "нужен установщик" not in js, "чип — «доступна X», как у соседних строк"
+    assert 'id="upd-mcp-installer-hint" hidden>Обновление — установщиком BPMkit<' in html
+    assert "installerHint.hidden = !installerRequired" in js
     assert "ставится установщиком" in js
     assert "installerRequired" in js
 
