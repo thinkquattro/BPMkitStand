@@ -31,14 +31,14 @@ INSTALLER_UNINSTALL_KEY = "{9F5C2E14-7A63-4B8D-9C21-6E0D4A3B57F2}_is1"
 ALLOW_PIP_ENV = "BPMKIT_HUB_ALLOW_PIP"
 
 
-def _registry_locations() -> list:
+def _registry_locations(roots: tuple = ("HKEY_CURRENT_USER", "HKEY_LOCAL_MACHINE")) -> list:
     try:
         import winreg  # type: ignore
     except ImportError:
         return []
     found = []
     sub = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" + INSTALLER_UNINSTALL_KEY
-    for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+    for root in (getattr(winreg, name) for name in roots):
         for view in (0, getattr(winreg, "KEY_WOW64_64KEY", 0), getattr(winreg, "KEY_WOW64_32KEY", 0)):
             try:
                 with winreg.OpenKey(root, sub, 0, winreg.KEY_READ | view) as key:
@@ -48,6 +48,14 @@ def _registry_locations() -> list:
             if value and value not in found:
                 found.append(str(value))
     return found
+
+
+def is_machine_install_only() -> bool:
+    """BPMkit стоит «для всех пользователей», а личной установки у текущей учётной записи
+    нет -- то же условие, что у установщика (``PersonalOverMachineInstall``)."""
+    if _registry_locations(("HKEY_CURRENT_USER",)):
+        return False
+    return any(os.path.isdir(p) for p in _registry_locations(("HKEY_LOCAL_MACHINE",)))
 
 
 def _default_locations() -> list:

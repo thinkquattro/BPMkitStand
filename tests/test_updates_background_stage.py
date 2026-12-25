@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+import standkit_companion.__main__ as cli_module
 import standkit_companion.backend as backend_module
 from standkit_companion.backend import BackendClient
 from standkit_companion.errors import ChannelError
@@ -93,6 +94,28 @@ class TestBackgroundStage:
         assert r.status()["staging"]["error"]["kind"] == "offline"
 
 
+class TestCliWaitsForDownload:
+    def test_cli_check_update_waits_for_background_download(self, monkeypatch, capsys):
+        """CLI-процесс не имеет права выйти раньше фонового скачивания."""
+        calls: list = []
+
+        class _Runner:
+            def run_action(self, action):
+                return {"available": True, "signed": True, "latest": "0.310.0",
+                        "staging": {"running": True}}
+
+            def wait_background_stage(self, timeout):
+                calls.append(timeout)
+                return {"running": False, "error": {"message": "Сети нет"}}
+
+        monkeypatch.setattr(cli_module, "build_runner", lambda path: _Runner())
+        monkeypatch.setattr(cli_module, "_config_path", lambda args: None)
+
+        assert cli_module._cmd_check_update(None) == 0
+        assert calls == [None]
+        assert "Сети нет" in capsys.readouterr().out
+
+
 class TestDownloadCeiling:
     def test_download_without_network_fails_with_reason_within_budget(
             self, tmp_path, monkeypatch):
@@ -116,6 +139,36 @@ class TestDownloadCeiling:
         assert info.value.kind == "offline" and str(info.value)
         assert clock["now"] <= backend_module.DOWNLOAD_DRY_BUDGET_S + 1.0
         assert seen[0] <= backend_module.DOWNLOAD_DRY_BUDGET_S
+
+        # сеть пропала ПОСРЕДИ файла: простой сокета входит в те же 60 с от последнего байта
+        clock["now"] = 0.0
+
+        class _Half:
+            status = 200
+            headers = {"Content-Length": "10"}
+            sent = False
+
+            def read1(self, _n):
+                if not self.sent:
+                    self.sent = True
+                    return b"abc"
+                clock["now"] += backend_module.DOWNLOAD_IDLE_TIMEOUT_S
+                raise OSError("timed out")
+
+            def close(self):
+                pass
+
+        half = _Half()
+
+        class _Opener:
+            def open(self, req, timeout=None):
+                return half  # данные были один раз, дальше -- тишина
+
+        client = BackendClient("https://publisher.example", "ENV", timeout=5.0, opener=_Opener())
+        with pytest.raises(ChannelError) as info:
+            client.download("/v1/content/installer/latest", tmp_path / "b.part")
+        assert info.value.kind == "offline" and str(info.value)
+        assert clock["now"] <= backend_module.DOWNLOAD_DRY_BUDGET_S + 1.0
 
 
 class TestWindowShowsStaging:

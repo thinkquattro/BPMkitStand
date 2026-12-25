@@ -83,7 +83,8 @@ exe) не меньше двух, последняя — после устано�
 `verified_at`. Когда установщик закончил, `reconcile_pending` сверяет поставку на диске
 (`verify_delivery`): версия `manifest.json` = поставленная, sha256 `bpmkit.exe` = сумма
 релиза этой версии (если она известна по проверке), exe не остался прежним файлом
-(сумма до установки), эталон `<exe>.sha256` = фактическая сумма. Сошлось — событие
+(сумма до установки), эталон `<exe>.sha256` = фактическая сумма, а в журнале установщика
+нет метки незавершённого копирования `BPMKIT_PARTIAL`. Сошлось — событие
 `applied` и `verified_at`; не сошлось — `install_partial`: смешанная поставка (например,
 `manifest.json` новый, а `bpmkit.exe` прежний, потому что его держал другой процесс и
 установщик ушёл в Abort посреди копирования). Это неудача версии (счётчик), а в
@@ -683,8 +684,10 @@ def verify_delivery(binary, version, *, expected_sha256=None, previous_sha256=No
     * `exe_unreadable` — `bpmkit.exe` нет или он не читается;
     * `exe_sha256` — сумма exe не равна сумме релиза этой версии (`expected_sha256`, когда
       она известна по проверке релиза);
-    * `exe_not_replaced` — сумма exe равна сумме файла ДО установки (`previous_sha256`), а
-      версия менялась: установщик положил `manifest.json` новой версии, а exe не заменил;
+    * `exe_not_replaced` — сумма релиза не известна, а сумма exe равна сумме файла ДО установки
+      (`previous_sha256`), хотя версия менялась: установщик положил `manifest.json` новой
+      версии, а exe не заменил. При известной сумме релиза решает только она: после обрыва
+      между exe и `manifest.json` повтор застаёт exe уже новым, и это не ошибка;
     * `sidecar` — эталон `<exe>.sha256` есть, а с фактической суммой exe не сходится.
 
     Возвращает `{ok, manifest, exe_sha256, sidecar_sha256, problems, detail}`; сама ничего не
@@ -714,7 +717,7 @@ def verify_delivery(binary, version, *, expected_sha256=None, previous_sha256=No
         problems.append("exe_sha256")
         notes.append(f"{path.name} не от версии {version} (sha256 …{actual[-8:]}, "
                      f"ожидался …{expected[-8:]})")
-    if (actual and previous and actual == previous and "exe_sha256" not in problems
+    if (actual and previous and actual == previous and not expected
             and not _same_version(previous_version, version)):
         problems.append("exe_not_replaced")
         notes.append(f"{path.name} остался прежним (версии {previous_version or '—'})")
@@ -772,6 +775,15 @@ def repair_target(state) -> Optional[str]:
     return version or None
 
 
+def _aborted_mid_copy(state, record: dict) -> bool:
+    """Установщик ЭТОЙ ожидающей установки закончил работу и сам пометил, что копирование
+    не дошло до конца. Уже сверенная установка (`verified_at`) не пересматривается."""
+    if record.get("via") != "installer" or record.get("verified_at"):
+        return False
+    launched = (releases.installer_status(state) or {}).get("launched") or {}
+    return not launched.get("running") and _installer_reported_partial(launched.get("log"))
+
+
 def reconcile_pending(state, *, now=None) -> Optional[dict]:
     """Подтвердить или снять ожидающую автоматическую установку. Сети не трогает.
 
@@ -799,8 +811,10 @@ def reconcile_pending(state, *, now=None) -> Optional[dict]:
       целиком (`verify_delivery`); сошлось — `installed` (событие `applied`, `verified_at`,
       дальше ждём рабочего старта), не сошлось — `install_partial`: смешанная поставка,
       неудача версии и `releases.auto_repair` (следующий проход ставит её заново);
-    * поставка осталась прежней, а установщик сам пометил незавершённое копирование
-      (`BPMKIT_PARTIAL`) — тоже `install_partial`.
+    * установщик сам пометил незавершённое копирование (`BPMKIT_PARTIAL`) — тоже
+      `install_partial`, какой бы ни была поставка: `manifest.json` и exe могли успеть
+      замениться, а новые файлы диспетчера и канала откат установщика удаляет. Проверяется
+      ДО подтверждения рабочим стартом: сервер с новым exe стартует и при неполной поставке.
 
     Подтверждение установщиком записывает `releases.current` (сам установщик состояние
     канала не трогает). Возвращает `{"kind": "confirmed"|"installed"|"install_partial"|
@@ -814,6 +828,17 @@ def reconcile_pending(state, *, now=None) -> Optional[dict]:
     moment = _aware(now)
     at = _iso(moment)
     applied = str(record.get("applied_version") or "")
+    if _aborted_mid_copy(state, record):
+        launched = state.releases.get("installer_launched") or {}
+        check = verify_delivery(record.get("binary") or "", applied,
+                                expected_sha256=record.get("expected_sha256"),
+                                previous_sha256=record.get("previous_sha256"),
+                                previous_version=record.get("previous_version"))
+        if check["ok"]:
+            check["problems"] = ["installer_aborted"]
+            check["detail"] = ("установщик прервался посреди копирования: часть файлов "
+                               "поставки могла остаться прежней или быть удалена откатом")
+        return _install_partial(state, record, applied, at, check, log=launched.get("log"))
     marker = read_startup_marker()
     if (marker is not None and marker["ok"] and _same_version(marker["version"], applied)
             and _after_install(record, marker.get("ok_at"))):
@@ -858,12 +883,6 @@ def reconcile_pending(state, *, now=None) -> Optional[dict]:
                via="installer", trigger=record.get("trigger"), verified=True)
         state.save()
         return {"kind": "installed", "version": applied}
-    if _installer_reported_partial(launched.get("log")):
-        check = verify_delivery(record.get("binary") or "", applied,
-                                expected_sha256=record.get("expected_sha256"),
-                                previous_sha256=record.get("previous_sha256"),
-                                previous_version=record.get("previous_version"))
-        return _install_partial(state, record, applied, at, check, log=launched.get("log"))
     if _installer_needs_admin(launched.get("log")):
         rel["auto"] = None
         # Запомнить по версии: каталог установки бывает доступен на запись (C:\BPMkit), и без

@@ -84,8 +84,11 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from standkit import __version__ as _standkit_version
 from standkit.registry import bpmkit_config_dir
-from standkit.platform import ProcessError, independent_child_env, is_alive, spawn_hidden
+from standkit.platform import (ProcessError, independent_child_env, is_alive, is_elevated,
+                              spawn_hidden)
+from standkit_hub import installed_exe as _installed_exe
 
 from . import fsutil, mcp_mutex, signature
 from .backend import CONTENT_PREFIX
@@ -170,9 +173,9 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 #: Текст, который обязан увидеть человек после подмены бинаря. Константой — потому что его
 #: показывают три места (результат вызова, состояние, UI хаба), и разъехаться они не должны.
 RESTART_MESSAGE = (
-    "Обновление MCP установлено. Перезапустите Claude Desktop: подмена файла не "
-    "перезапускает уже работающий MCP-сервер, и до перезапуска продолжает работать "
-    "прежняя версия."
+    "Обновление MCP установлено. Если MCP сейчас работает в ИИ-хосте, перезапустите этот "
+    "хост или нажмите «Перезапустить MCP» в настройках диспетчера: до перезапуска работает "
+    "прежняя версия. Если MCP не запущен, перезапуск не нужен."
 )
 
 
@@ -1707,6 +1710,16 @@ def check_installer(client, version: str = LATEST) -> dict:
     return meta
 
 
+def hub_repair_needed(state) -> bool:
+    """Самообновление диспетчера запускали, а работает версия старше целевой.
+
+    Тогда установщик ТОЙ ЖЕ версии MCP ставить есть зачем: диспетчер из его комплекта
+    новее работающего. После удачного обновления любым путём условие ложно."""
+    launched = state.hub.get("self_update_launched")
+    target = str((launched if isinstance(launched, dict) else {}).get("version") or "").strip()
+    return is_numeric_version(target) and compare_versions(target, _standkit_version) > 0
+
+
 def stage_installer(client, state, ctx, version: str = LATEST) -> dict:
     """Скачать установщик в стейджинг и полностью его проверить (сайдкар, `kind`,
     PE-заголовок). Дословный порядок шагов `stage()` выше (meta → signed → pubkey →
@@ -1747,12 +1760,21 @@ def stage_installer(client, state, ctx, version: str = LATEST) -> dict:
     # Канал «latest» может отстать от установленной поставки (опубликованная версия
     # старше): тогда готовить нечего — тем же сравнением, что у `check()`, иначе
     # кнопка «Установить» откатила бы установку. Явно названная версия не
-    # перехватывается: её просит вызывающий осознанно.
+    # перехватывается: её просит вызывающий осознанно. Исключение — та же версия, когда
+    # самообновление диспетчера не удалось (`hub_repair_needed`): иначе «Обновить
+    # установщиком» отвечала бы «скачивать нечего» как раз тому, кому она нужна.
+    for_hub = False
     if target == LATEST and is_numeric_version(meta_version):
         installed = _current_version(state, ctx)
-        if installed and compare_versions(meta_version, installed) <= 0:
-            return {"reason": "up_to_date", "staged": False, "version": meta_version,
-                    "current": installed, "filename": filename}
+        order = compare_versions(meta_version, installed) if installed else 1
+        if order <= 0:
+            bundled = _optional_meta_version(meta.get("standkit_version"))
+            for_hub = (order == 0 and hub_repair_needed(state)
+                       and not (bundled and is_numeric_version(bundled)
+                                and compare_versions(bundled, _standkit_version) <= 0))
+            if not for_hub:
+                return {"reason": "up_to_date", "staged": False, "version": meta_version,
+                        "current": installed, "filename": filename}
 
     pubkey_raw = signature.decode_pubkey(getattr(ctx, "artifact_pubkey", ""))
 
@@ -1879,6 +1901,8 @@ def stage_installer(client, state, ctx, version: str = LATEST) -> dict:
         # и UI честно говорит «диспетчер обновится из комплекта установщика», а не
         # выдумывает номер.
         "standkit_version": _optional_meta_version(meta.get("standkit_version")),
+        # установщик уже установленной версии MCP — только ради диспетчера из комплекта
+        "for_hub": for_hub,
         "sidecar": sidecar,
     }
     rel["installer_staged"] = record
@@ -1951,6 +1975,9 @@ def installer_status(state, *, now_iso: Optional[str] = None) -> dict:
             except Exception:  # noqa: BLE001 - статус не имеет права упасть из-за OS-проверки
                 running = False
         launched_out["running"] = running
+        # Тихий установщик об отказе из-за прав говорит только строкой журнала.
+        from .autoupdate import _installer_needs_admin
+        launched_out["needs_admin"] = not running and _installer_needs_admin(launched.get("log"))
     return {"staged": staged, "launched": launched_out}
 
 
@@ -1978,11 +2005,20 @@ def _launched_recently(launched_at, now_iso: Optional[str]) -> bool:
     return 0 <= (now - started).total_seconds() <= INSTALLER_RUNNING_WINDOW_SEC
 
 
+def _repair_pending(state, version: str) -> bool:
+    """Задание «поставить `version` заново» (`auto_repair`) ещё не выполнено."""
+    repair = state.releases.get("auto_repair")
+    target = str((repair if isinstance(repair, dict) else {}).get("version") or "").strip()
+    return is_numeric_version(target) and compare_versions(target, version) == 0
+
+
 def prune_stale_installer_staged(state, ctx) -> bool:
     """Снять `installer_staged`, если его версия не новее установленной, и удалить файл
     стейджинга. Без этого после установки запись жила вечно, и сервер на каждом выходе
     MCP запускал «триггер выхода» ради уже установленной версии. Установленная версия —
     `_current_version` (состояние канала либо `manifest.json` поставки, что новее).
+    Не снимается установщик версии, которую автоматика ремонтирует (`auto_repair`):
+    после обрыва `manifest.json` может быть уже новым, а поставка — неполной.
     Возвращает `True`, если запись снята."""
     rel = state.releases
     record = rel.get("installer_staged")
@@ -1993,6 +2029,11 @@ def prune_stale_installer_staged(state, ctx) -> bool:
     if (not version or not installed or not is_numeric_version(version)
             or not is_numeric_version(installed)
             or compare_versions(version, installed) > 0):
+        return False
+    if (record.get("for_hub") and compare_versions(version, installed) == 0
+            and hub_repair_needed(state)):
+        return False
+    if _repair_pending(state, version) and compare_versions(version, installed) == 0:
         return False
     path = str(record.get("path") or "")
     if path:
@@ -2110,6 +2151,11 @@ def apply_installer(state, ctx, *, target: Optional[str] = None,
                 f"/LOG={setup_log}"]
         if swap_busy:
             argv.append(SWAPBUSY_FLAG)
+        # Тихий запуск без ключа режима всегда «для меня», даже у повышенного процесса, и
+        # поверх установки «для всех» отказывает. Без прав ключ не передаём: он поднял бы UAC.
+        if is_elevated() is True:
+            if _installed_exe.is_machine_install_only():
+                argv.append("/ALLUSERS")
         # Установщик переживает вызывающего (CLI BPMkit выходит сразу после запуска) и
         # сам зовёт `bpmkit.exe setup …`: переменные загрузчика PyInstaller frozen-родителя
         # ему не передаются (`independent_child_env`), иначе тот `bpmkit.exe` взял бы
@@ -2272,8 +2318,8 @@ def rollback(state, ctx, *, version: Optional[str] = None) -> dict:
         rel["auto"] = None
         rel["last_auto_event"] = {"kind": "manual_rollback", "from": rolled_from,
                                   "to": restored or None, "at": utc_now_iso()}
-    message = (f"Возвращена версия {restored or 'предыдущая'}. Перезапустите Claude Desktop, "
-               f"чтобы MCP-сервер запустился из вернувшегося файла.")
+    message = (f"Возвращена версия {restored or 'предыдущая'}. Если MCP сейчас работает в "
+               f"ИИ-хосте, перезапустите этот хост, чтобы MCP запустился из вернувшегося файла.")
     state.mark("releases", "ok", message)
     state.save()
 

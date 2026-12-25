@@ -97,8 +97,7 @@ def validate_agent_config(config: HubConfig) -> list[str]:
     problems: list[str] = []
     if not config.token_ref:
         problems.append(
-            "Не задана ссылка на control-токен агента (token_ref) — заполните её на "
-            "панели «Агент по умолчанию» и задайте сам секрет через редактор секретов."
+            "Не задан токен управления. Нажмите «Задать» в поле «Токен управления» ниже."
         )
     if not config.registry_path:
         problems.append("Не задан путь к реестру стендов (registry_path).")

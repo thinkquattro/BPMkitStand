@@ -1592,6 +1592,61 @@ class TestConcurrentAutoUpdateAndVerification:
         assert result["kind"] == "install_partial"
         assert autoupdate.repair_target(state) == "1.3.20"
 
+    @pytest.mark.parametrize("server_started", [False, True])
+    def test_partial_marker_wins_over_matching_exe_and_manifest(self, env, tmp_path,
+                                                                server_started):
+        """Прерванная установка успела заменить manifest.json и exe, а новые файлы канала
+        откат удалил: сверка сумм сходится, но это `install_partial` с ремонтом, а не
+        `installed`/`confirmed` — даже если сервер новой версии уже поднялся."""
+        state, _ctx, binary, marker_path = env
+        _pending(state, binary)
+        (binary.parent.parent / "manifest.json").write_text(
+            json.dumps({"version": "1.3.20"}), encoding="utf-8")
+        binary.write_bytes(NEW_EXE)
+        if server_started:
+            _marker(marker_path, ok=True, ok_at="2026-10-20T11:55:00Z")
+        log = tmp_path / "installer_setup.log"
+        log.write_bytes(b"Log opened.\r\n"
+                        + b"2026-10-24 13:01:21.600   BPMKIT_PARTIAL: aborted_mid_copy\r\n")
+        _launched_finished(state, log)
+
+        result = autoupdate.reconcile_pending(state, now=NOW)
+
+        assert result["kind"] == "install_partial"
+        assert result["problems"] == ["installer_aborted"]
+        assert autoupdate.repair_target(state) == "1.3.20"
+        assert state.releases["last_auto_event"]["kind"] == "install_partial"
+
+    def test_repair_after_abort_between_exe_and_manifest(self, env, monkeypatch, tmp_path):
+        """Обрыв после замены exe, но до manifest.json: повтор установщика доводит поставку до
+        конца, и совпадение exe с файлом ДО повтора — не «exe не заменён»: его сумма равна
+        сумме релиза."""
+        state, ctx, binary, _m = env
+        _pending(state, binary)
+        state.releases["auto"].update(expected_sha256=_sha(NEW_EXE),
+                                      previous_sha256=_sha(OLD_EXE), verified_at=None)
+        binary.write_bytes(NEW_EXE)
+        log = tmp_path / "installer_setup.log"
+        log.write_bytes(b"2026-10-24 13:01:21.600   BPMKIT_PARTIAL: aborted_mid_copy\r\n")
+        _launched_finished(state, log)
+        assert autoupdate.reconcile_pending(state, now=NOW)["kind"] == "install_partial"
+
+        calls = _Calls()
+        _stub_channel(monkeypatch, calls)
+        payload = _run(state, ctx, check=_check(sha256=_sha(NEW_EXE)))
+        assert (payload["decision"], calls.log[-1][0]) == ("applied", "apply_installer")
+        assert state.releases["auto"]["previous_sha256"] == _sha(NEW_EXE)
+        (binary.parent.parent / "manifest.json").write_text(
+            json.dumps({"version": "1.3.20"}), encoding="utf-8")
+        binary.with_name(binary.name + ".sha256").write_text(
+            f"{_sha(NEW_EXE)}  BPMkit.exe\n", encoding="utf-8")
+        log.write_bytes(b"Installation process succeeded.\r\n")
+        _launched_finished(state, log)
+
+        assert autoupdate.reconcile_pending(state, now=NOW)["kind"] == "installed"
+        assert state.releases["auto_repair"] is None
+        assert state.releases["auto_failures"] == {"1.3.20": 1}, "неудача только у обрыва"
+
     def test_installer_exe_busy_deferred_marker(self, env, tmp_path):
         """Установщик не дождался освобождения exe и отказал ДО копирования — отложено."""
         state, _ctx, binary, _m = env
@@ -1623,6 +1678,52 @@ class TestConcurrentAutoUpdateAndVerification:
         assert auto_at_launch["repair"] is True
         assert auto_at_launch["expected_sha256"] == _sha(NEW_EXE)
         assert state.releases["last_auto_event"]["repair"] is True
+
+    def test_repair_launches_real_installer_when_manifest_is_already_new(
+            self, env, monkeypatch, tmp_path):
+        """Обрыв после manifest.json и exe: подготовка и запуск — настоящие. Установщик той
+        же версии запускается (не `nothing_staged`), между проходами не снимается и второй
+        раз не качается; ремонт удался — снимается."""
+        state, ctx, binary, _m = env
+        _pending(state, binary)
+        (binary.parent.parent / "manifest.json").write_text(
+            json.dumps({"version": "1.3.20"}), encoding="utf-8")
+        binary.write_bytes(NEW_EXE)
+        log = tmp_path / "installer_setup.log"
+        log.write_bytes(b"2026-10-24 13:01:21.600   BPMKIT_PARTIAL: aborted_mid_copy\r\n")
+        _launched_finished(state, log)
+        assert autoupdate.reconcile_pending(state, now=NOW)["kind"] == "install_partial"
+        blob = _blob("1.3.20")
+        filename = "bpmkit-setup-1.3.20.exe"
+        client = FakeClient(_installer_meta("1.3.20", blob, filename=filename), blob,
+                            sidecar=_installer_sidecar(filename, blob))
+        launches = []
+
+        def busy_then_ok(argv, **_kw):
+            launches.append(Path(argv[0]))
+            if len(launches) == 1:
+                raise releases.ProcessError("файл занят")
+            return 77
+
+        monkeypatch.setattr(releases, "spawn_hidden", busy_then_ok)
+        check = _check(current="1.3.20", available=False)
+
+        def run():
+            return autoupdate.execute(state, _Session(client, ctx), _settings(),
+                                      trigger="schedule", now=NOW, check=check)
+
+        assert run()["reason"] != "nothing_staged"
+        assert releases.prune_stale_installer_staged(state, ctx) is False, "ремонт не закончен"
+        payload = run()
+
+        assert (payload["decision"], payload["reason"]) == ("applied", "policy_ok")
+        assert len(launches) == 2 and launches[-1].is_file()
+        assert len(client.file_calls) == 1, "повторный проход не качает установщик заново"
+        assert state.releases["auto"]["repair"] is True
+        log.write_bytes(b"Installation process succeeded.\r\n")
+        _launched_finished(state, log)
+        assert autoupdate.reconcile_pending(state, now=NOW)["kind"] == "installed"
+        assert releases.prune_stale_installer_staged(state, ctx) is True
 
     def test_repair_stops_after_failure_limit(self, env, monkeypatch):
         state, ctx, binary, _m = env

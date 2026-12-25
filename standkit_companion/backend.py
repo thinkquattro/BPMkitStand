@@ -287,9 +287,12 @@ class _StreamInterrupted(ChannelError):
     `written` — сколько байт эта попытка успела записать: по нему решается, была ли
     попытка живой."""
 
-    def __init__(self, *args, written: int = 0, **kwargs) -> None:
+    def __init__(self, *args, written: int = 0, last_data_at: Optional[float] = None,
+                 **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.written = int(written)
+        #: Когда пришёл последний байт (по `_monotonic`); от него считается «пустой» бюджет.
+        self.last_data_at = last_data_at
 
 
 @dataclass(frozen=True)
@@ -555,9 +558,13 @@ class BackendClient:
                 total_written += gained
                 dry_attempts = 0 if gained > 0 else dry_attempts + 1
                 if gained > 0:
-                    dry_since = _monotonic()
+                    # От последнего байта, а не от обнаружения обрыва: простой сокета,
+                    # которым обрыв обнаружен, уже входит в «пустое» время.
+                    dry_since = (exc.last_data_at if exc.last_data_at is not None
+                                 else _monotonic())
                 if (dry_attempts > DOWNLOAD_STALL_RETRIES
-                        or _monotonic() - dry_since >= DOWNLOAD_DRY_BUDGET_S):
+                        or (_monotonic() - dry_since + DOWNLOAD_RETRY_PAUSE_S
+                            >= DOWNLOAD_DRY_BUDGET_S)):
                     raise
                 reconnects += 1
                 _sleep(DOWNLOAD_RETRY_PAUSE_S)
@@ -779,16 +786,21 @@ def _stream_to_file(resp, dest: Path, *, mode: str, chunk_size: int,
     """
     handle = None
     written = 0
+    last_data_at = None
+    # `read1` отдаёт то, что уже пришло, не дожидаясь полного куска: время последнего
+    # байта точное, и недобранный кусок не теряется при обрыве.
+    read = getattr(resp, "read1", None) or resp.read
     try:
         while True:
             try:
-                chunk = resp.read(max(1, int(chunk_size)))
+                chunk = read(max(1, int(chunk_size)))
             except (urllib.error.URLError, socket.timeout, OSError) as exc:
                 raise _StreamInterrupted(
                     "Обрыв соединения при скачивании файла",
                     kind="offline",
                     detail=_clip(_reason_text(exc)),
                     written=written,
+                    last_data_at=last_data_at,
                 ) from None
             if not chunk:
                 break
@@ -803,6 +815,7 @@ def _stream_to_file(resp, dest: Path, *, mode: str, chunk_size: int,
                     detail=_clip(str(exc)),
                 ) from None
             written += len(chunk)
+            last_data_at = _monotonic()
             if max_bytes is not None and (already + written) > int(max_bytes):
                 raise ChannelError(
                     "Файл больше разрешённого потолка — скачивание прервано",

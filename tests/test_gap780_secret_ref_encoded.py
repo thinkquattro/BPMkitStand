@@ -19,7 +19,7 @@ import re
 from pathlib import Path
 
 import standkit_hub.server as server_module
-from tests.test_hub_server import _request, _start_hub
+from tests.test_hub_server import _close_hub_servers, _request, _start_hub  # noqa: F401 - autouse-фикстура
 
 REF = "bpmsoft-mcp:remote:token"
 ENCODED = "bpmsoft-mcp%3Aremote%3Atoken"

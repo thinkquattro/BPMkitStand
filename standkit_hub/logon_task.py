@@ -17,6 +17,8 @@
   читает его из хранилища секретов BPMkit сам.
 * Задача не заменяет кнопку «Запустить»: если ``serve-http`` уже работает (поднят диспетчером),
   повторный экземпляр отказывается на занятом порту и тихо завершается.
+* Команда задачи запоминается (``remember_task_command``): по ней «Остановить» узнаёт сервер,
+  поднятый задачей, и после смены настроек или удаления самой задачи.
 * Вне Windows возможности нет: ``supported=False``.
 """
 
@@ -37,6 +39,8 @@ from standkit.platform import run_console_tree
 from standkit.tempfiles import create_exclusive
 from standkit_hub.config import HubConfig
 from standkit_hub.remote_mode import (
+    _START_TOKEN_WAIT_S,
+    TOKEN_ABSENT,
     RemoteModeController,
     build_serve_argv,
     validate_remote_config,
@@ -185,6 +189,7 @@ class LogonTaskController:
         if rc == 0:
             command, arguments = _xml_field(xml, "Command"), _xml_field(xml, "Arguments")
             payload["command"] = f"{command} {arguments}".strip()
+            self.remote.remember_task_command(command, arguments)
             expected = self._expected()
             if expected is not None:
                 payload["up_to_date"] = (command, arguments) == expected
@@ -201,7 +206,9 @@ class LogonTaskController:
         if expected is None:
             raise LogonTaskError("Не найден BPMkit.exe: укажите путь в Настройки → Основные → "
                                  "«CLI BPMkit» или установите BPMkit.")
-        if not self.remote.token_present(fresh=True):
+        # Отказ -- только на точное «токена нет»; медленный CLI задаче не помеха: serve-http
+        # проверяет токен сам при каждом входе.
+        if self.remote.token_state(fresh=True, wait=_START_TOKEN_WAIT_S) == TOKEN_ABSENT:
             raise LogonTaskError(
                 f"Токен «{self.config.remote_token_ref}» не найден в хранилище секретов BPMkit -- "
                 "задача при входе не поднимет сервер. Сначала нажмите «Сгенерировать токен».")

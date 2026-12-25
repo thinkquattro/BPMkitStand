@@ -24,6 +24,10 @@
   наличие проверяет ``BPMkit.exe setup remote-token --status --ref``, а задаёт/создаёт токен
   ``setup remote-token --from-env`` / ``--generate`` (значение уходит переменной окружения
   процесса, не argv). Токен в командной строке ``serve-http`` сам отвергает.
+* Сервер, поднятый задачей Планировщика «при входе» (или той же командой в консоли), pid-файла
+  диспетчера не имеет. Его находит ``standkit_hub.serve_processes`` по таблице процессов и портов,
+  без запуска утилит. Останавливается только процесс с доказанной принадлежностью; на остальных
+  диспетчер пишет «не останавливает».
 * Живость -- по ``GET /healthz`` (отвечает без авторизации и без секретов): процесс жив,
   но порт не отвечает -- это «запускается» либо «не отвечает», а не «работает».
 * Резолв ``BPMkit.exe`` -- ТОТ ЖЕ, что у экрана лицензии и канала обновлений
@@ -44,12 +48,13 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Optional
 
 from standkit.platform import (
-    ProcessError, is_alive, run_console, run_console_tree, spawn_hidden, stop,
+    ProcessError, is_alive, process_create_time, process_image_path, run_console, run_console_tree,
+    spawn_hidden, stop,
 )
 from standkit.secrets import has_secret as _default_has_secret
 from standkit_hub import license_api
@@ -58,9 +63,18 @@ from standkit_hub.config import (
     DEFAULT_REMOTE_TOKEN_REF,
     HubConfig,
 )
+from standkit_hub.serve_processes import (
+    ServeServer, command_of, find_server, port_owners, still_same, system_table,
+)
 
 _PID_FILE_NAME = "standkit-hub-remote.json"
 _LOG_FILE_NAME = "standkit-hub-remote.log"
+#: Команды, которые диспетчер записывал в задачу «при входе»: сервер задачи может работать со
+#: старыми настройками после их смены и после удаления задачи.
+_TASK_COMMANDS_FILE_NAME = "remote-task-commands.json"
+_TASK_COMMANDS_KEEP = 5
+#: На сколько время создания процесса может отличаться от записи в pid-файле, секунд.
+_CREATED_TOLERANCE_S = 60.0
 
 #: Ответ ``/healthz`` ждём недолго: проба идёт из потока запроса хаба, а опрос статуса
 #: частый. Живой локальный сервер отвечает за миллисекунды.
@@ -70,6 +84,13 @@ _HEALTH_TIMEOUT_S = 1.5
 #: сразу отказал: нет токена, порт занят). Дольше -- UI не должен висеть на кнопке.
 _STARTUP_WAIT_S = 6.0
 _STARTUP_POLL_S = 0.25
+#: Сколько живой процесс без ответа /healthz считается «запускается»: холодный старт
+#: ``BPMkit.exe`` на медленной машине -- больше минуты.
+_STARTING_WINDOW_S = 120.0
+#: Процесс, умерший раньше этого срока после старта, -- отказ запуска, а не штатный конец.
+_EARLY_EXIT_S = 300.0
+#: Причина последнего отказа запуска: путь pid-файла -> текст (в памяти диспетчера).
+_LAST_EXIT: dict = {}
 
 #: Подмножество допустимых значений ``--profile`` для проверки ДО запуска: формат, а не список
 #: (список профилей живёт в ``toolsets.PROFILES`` сервера BPMkit, хаб его не импортирует).
@@ -83,29 +104,104 @@ _WILDCARD_HOSTS = ("0.0.0.0", "::", "[::]", "")
 #: --from-env`` (то же, что ``remote_transport.ENV_TOKEN_VALUE`` сервера BPMkit).
 TOKEN_ENV_VAR = "BPMKIT_REMOTE_TOKEN_VALUE"
 
-#: Ответ CLI на статус токена кэшируется: статус удалённого режима опрашивается часто, а запуск
-#: ``BPMkit.exe`` -- это процесс (холодный старт под антивирусом до секунд).
-_TOKEN_CACHE_TTL_S = 20.0
-#: Таймаут запуска CLI для ЧТЕНИЯ статуса токена. Статус опрашивается часто, поэтому ждать его
-#: дольше нескольких секунд нельзя; но холодный старт ``BPMkit.exe`` на медленной машине --
-#: до 17-18 с (замер приёмки на госте), так что порог с запасом выше этого.
-_TOKEN_CLI_TIMEOUT_S = 30.0
+#: Наличие токена по ответу CLI. «Не удалось узнать» -- отдельный ответ: медленный CLI не
+#: значит, что токена нет.
+TOKEN_PRESENT = "present"
+TOKEN_ABSENT = "absent"
+TOKEN_CHECKING = "checking"
+TOKEN_UNKNOWN = "unknown"
+
+#: Сколько живёт ответ CLI, секунд от КОНЦА проверки. Запуск ``BPMkit.exe`` на медленной машине
+#: идёт до полутора минут, поэтому срок, отсчитанный от начала, истекал бы раньше ответа.
+_TOKEN_TTL_S = {TOKEN_PRESENT: 600.0, TOKEN_ABSENT: 60.0, TOKEN_UNKNOWN: 60.0}
+#: Сколько запрос статуса ждёт идущую проверку: дольше страница не висит, ответ -- «проверяется».
+_TOKEN_STATUS_WAIT_S = 1.5
+#: Сколько «Запустить» ждёт проверку. Не дождались -- запускаем: ``serve-http`` проверяет токен
+#: сам и без него не стартует.
+_START_TOKEN_WAIT_S = 45.0
+#: Таймаут самого процесса проверки. Она идёт в фоне и одна на диспетчер, поэтому потолок выше
+#: холодного старта ``BPMkit.exe`` под нагрузкой (замер приёмки -- 81 с).
+_TOKEN_CLI_TIMEOUT_S = 120.0
 #: Таймаут запуска CLI для ЗАПИСИ в хранилище секретов (создать/задать токен). Это разовое
-#: действие человека по кнопке: убитый по таймауту процесс мог уже записать токен, а ответ
-#: «не удалось» вводит в заблуждение, поэтому ждём заведомо дольше холодного старта (17,5 с на
-#: медленном госте). Страница на это время показывает, что идёт работа.
-_TOKEN_WRITE_CLI_TIMEOUT_S = 90.0
+#: действие человека по кнопке: убитый по таймауту процесс мог уже записать токен, поэтому ждём
+#: заведомо дольше холодного старта. Страница на это время показывает, что идёт работа.
+_TOKEN_WRITE_CLI_TIMEOUT_S = 180.0
+#: Тот же срок -- для записи секретов стендов (``standkit_hub.bpmkit_secrets``).
+WRITE_CLI_TIMEOUT_S = _TOKEN_WRITE_CLI_TIMEOUT_S
 #: Файл-метка «токена нет» в каталоге запуска: переживает перезапуск диспетчера, чтобы
 #: автозапуск не гонял холодный ``BPMkit.exe setup remote-token --status`` на каждом старте.
 _TOKEN_ABSENT_FILE_NAME = "remote-token-absent.json"
 _TOKEN_CACHE: dict = {}
 _TOKEN_CACHE_LOCK = threading.Lock()
+#: Идущие проверки токена: ключ -> ``_TokenProbe``. Одна на пару «CLI + ссылка», сколько бы
+#: вкладок и запросов ни спрашивало.
+_TOKEN_PROBES: dict = {}
+#: Создание/смена токена -- по одному за раз.
+_TOKEN_WRITE_LOCK = threading.Lock()
+
+
+#: Процесс проверки -- один на диспетчер: новая проверка ждёт конца прошлой, даже если ответ
+#: прошлой уже не нужен (токен за это время сменили).
+_TOKEN_RUN_LOCK = threading.Lock()
+
+
+class _TokenProbe:
+    """Одна идущая проверка токена; ждать её могут несколько запросов."""
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.state = TOKEN_UNKNOWN
+        #: Когда запущен процесс (``time.monotonic``); ``None`` -- ещё в очереди.
+        self.started: Optional[float] = None
+        #: Токен записан после начала проверки: её ответ не годится никому.
+        self.stale = False
+
+
+def _drop_token_state_locked() -> None:
+    """Забыть ответы и обесценить идущие проверки. Вызывать под ``_TOKEN_CACHE_LOCK``."""
+    _TOKEN_CACHE.clear()
+    for probe in _TOKEN_PROBES.values():
+        probe.stale = True
+    _TOKEN_PROBES.clear()
 
 
 def invalidate_token_cache() -> None:
-    """Сбросить кэш статуса токена (после создания/смены токена)."""
+    """Сбросить кэш статуса токена (после создания/смены токена). Ответ уже идущей проверки
+    в кэш не попадёт: он мог быть снят до смены."""
     with _TOKEN_CACHE_LOCK:
-        _TOKEN_CACHE.clear()
+        _drop_token_state_locked()
+
+
+def remember_token_state(cli: list, ref: str, state: Optional[str]) -> None:
+    """Запомнить состояние секрета ``ref`` сразу после записи (``None`` -- исход неизвестен,
+    спросить заново). Ответ проверки, начатой до записи, обесценивается."""
+    key = (tuple(cli), ref)
+    with _TOKEN_CACHE_LOCK:
+        probe = _TOKEN_PROBES.pop(key, None)
+        if probe is not None:
+            probe.stale = True
+        _TOKEN_CACHE.pop(key, None)
+        if state is not None:
+            _TOKEN_CACHE[key] = (time.monotonic(), state)
+
+
+def _token_state_from_cli(rc: int, out: str, ref: str) -> str:
+    """Ответ ``setup remote-token --status`` -> состояние токена.
+
+    Код 1 CLI отдаёт и на «токена нет», и на отказ хранилища (в JSON есть ``error``), и на
+    собственное падение (JSON нет) -- «нет» только в первом случае."""
+    if rc == 0:
+        return TOKEN_PRESENT
+    if rc == 2:   # старый CLI не знает команду: прежняя проверка по хранилищу standkit
+        return TOKEN_PRESENT if _default_has_secret(ref) else TOKEN_ABSENT
+    if rc != 1:
+        return TOKEN_UNKNOWN
+    text = out or ""
+    try:
+        data = json.loads(text[text.index("{"):text.rindex("}") + 1])
+    except ValueError:
+        return TOKEN_UNKNOWN
+    return TOKEN_UNKNOWN if isinstance(data, dict) and data.get("error") else TOKEN_ABSENT
 
 
 def default_cli_runner(argv: list, env: Optional[dict] = None, timeout: float = _TOKEN_CLI_TIMEOUT_S) -> tuple:
@@ -127,7 +223,7 @@ def default_cli_runner(argv: list, env: Optional[dict] = None, timeout: float = 
     except Exception as exc:  # noqa: BLE001 - один вид отказа наружу
         if isinstance(exc, subprocess.TimeoutExpired):
             return -1, "", (f"BPMkit.exe не ответил за {int(timeout)} с (медленная машина или "
-                            "антивирус проверяет запуск). Повторите: токен мог быть уже создан.")
+                            "антивирус проверяет запуск).")
         return -1, "", f"{type(exc).__name__}: {exc}"
     rc = proc.returncode if proc.returncode is not None else -1
     return int(rc), proc.stdout or "", proc.stderr or ""
@@ -250,9 +346,13 @@ def default_health_probe(host: str, port: int, *, timeout: float = _HEALTH_TIMEO
 def default_image_of(pid: int) -> Optional[str]:
     """Имя образа процесса по pid (``BPMkit.exe``) либо ``None``, если узнать не удалось.
 
-    Windows -- ``tasklist`` через ``run_console`` (без окна); Linux -- ``/proc/<pid>/comm``."""
+    Windows -- WinAPI, запасной путь -- ``tasklist`` через ``run_console`` (без окна);
+    Linux -- ``/proc/<pid>/comm``."""
     try:
         if sys.platform == "win32":
+            path = process_image_path(int(pid))
+            if path:
+                return path.replace("/", "\\").rsplit("\\", 1)[-1]
             proc = run_console(["tasklist", "/FI", f"PID eq {int(pid)}", "/FO", "CSV", "/NH"],
                                capture_output=True, text=True, timeout=10,
                                encoding="utf-8", errors="replace")
@@ -283,7 +383,8 @@ class RemoteModeController:
                  cli_runner: Optional[Callable] = None,
                  sleep: Callable[[float], None] = time.sleep,
                  image_of: Callable[[int], Optional[str]] = default_image_of,
-                 startup_wait: float = _STARTUP_WAIT_S):
+                 startup_wait: float = _STARTUP_WAIT_S,
+                 processes=None):
         self.config = config
         self._cli_resolver = cli_resolver or (lambda: license_api.find_cli(config.companion))
         self._spawn = spawn
@@ -298,6 +399,8 @@ class RemoteModeController:
         self._sleep = sleep
         self._image_of = image_of
         self._startup_wait = startup_wait
+        #: Таблица процессов и портов (``serve_processes``); ``None`` -- не Windows.
+        self._processes = processes if processes is not None else system_table()
 
     # --- пути ---
 
@@ -327,6 +430,15 @@ class RemoteModeController:
                 "warned": bool(warned)}), encoding="utf-8")
         except OSError:
             pass
+
+    def _mark_absence_warned(self) -> bool:
+        """Отметить, что об отсутствии токена предупредили. Метки нет (токен успели создать) --
+        ничего не пишет и возвращает ``False``."""
+        with _TOKEN_CACHE_LOCK:
+            if self._read_absent_marker() is None:
+                return False
+            self._write_absent_marker(warned=True)
+            return True
 
     def _clear_absent_marker(self) -> None:
         try:
@@ -364,6 +476,94 @@ class RemoteModeController:
         except OSError:
             pass
 
+    # --- сервер, поднятый не диспетчером ---
+
+    def _task_commands(self) -> list:
+        """Команды задачи «при входе», которые записал сам диспетчер: ``[(exe, аргументы)]``."""
+        try:
+            data = json.loads((self.config.resolve_run_dir() / _TASK_COMMANDS_FILE_NAME)
+                              .read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        rows = data if isinstance(data, list) else []
+        return [(row[0], row[1]) for row in rows
+                if isinstance(row, list) and len(row) == 2 and all(isinstance(v, str) for v in row)]
+
+    def remember_task_command(self, command: str, arguments: str) -> None:
+        """Запомнить команду задачи: по ней узнаётся сервер, который эта задача подняла."""
+        entry = (str(command), str(arguments))
+        known = self._task_commands()
+        if not command or "serve-http" not in entry[1].split() or (known and known[0] == entry):
+            return
+        rows = [entry] + [row for row in known if row != entry]
+        path = self.config.resolve_run_dir() / _TASK_COMMANDS_FILE_NAME
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(rows[:_TASK_COMMANDS_KEEP], ensure_ascii=False),
+                            encoding="utf-8")
+        except OSError:
+            pass
+
+    def _outside_server(self) -> Optional[ServeServer]:
+        """Свой ``serve-http``, поднятый не диспетчером, или ``None``. Процессов не запускает."""
+        if self._processes is None:
+            return None
+        commands = self._task_commands()
+        cli = self._cli_or_none()
+        if cli and not validate_remote_config(self.config):
+            commands.insert(0, command_of(build_serve_argv(self.config, cli)))
+        try:
+            return find_server(self._processes, commands, int(self.config.remote_port))
+        except Exception:  # noqa: BLE001 - не прочиталось = не доказано
+            return None
+
+    def _foreign_note(self) -> tuple:
+        """``(это сервер BPMkit, текст)`` о постороннем на порту из настроек; порт свободен --
+        ``(False, "")``. Адрес спрашиваем, только если порт кто-то слушает."""
+        if self._processes is None:
+            return False, ""
+        host, port = str(self.config.remote_host).strip(), int(self.config.remote_port)
+        try:
+            owners = port_owners(self._processes, port)
+        except Exception:  # noqa: BLE001
+            owners = []
+        if not owners:
+            return False, ""
+        if self._probe(host, port) is None:
+            return False, f"порт {port} занят другой программой (pid {owners[0]})"
+        return True, (f"на {host}:{port} отвечает сервер BPMkit (pid {owners[0]}), но не "
+                      "подтвердилось, что его поднял диспетчер или его задача: диспетчер его не "
+                      "останавливает. Остановите его там, где запускали, или смените порт")
+
+    def _outside_note(self, server: ServeServer) -> str:
+        note = ("поднят задачей «Автозапуск при входе в Windows»" if server.by_task
+                else "запущен не из диспетчера, с настройками диспетчера")
+        host, port = str(self.config.remote_host).strip(), int(self.config.remote_port)
+        if (server.host, server.port) != (host, port):
+            note += (f"; работает на прежнем адресе, в настройках {host}:{port}: "
+                     "нажмите «Остановить», затем «Запустить»")
+        return note
+
+    def _stop_outside(self, server: ServeServer, timeout: float) -> bool:
+        """Остановить найденный сервер. Каждый процесс сверяется заново прямо перед остановкой."""
+        # Верхний процесс -- вместе с потомками; остальные -- если пережили его.
+        order = [server.root] + sorted(pid for pid in server.processes if pid != server.root)
+        for pid in order:
+            if not self._alive(pid):
+                continue
+            if not still_same(self._processes, server, pid):
+                if pid != server.root:
+                    continue        # сам завершился, а pid уже у другого процесса
+                raise RemoteModeError(
+                    "Процесс сервера сменился, пока шла проверка, -- ничего не остановлено. "
+                    "Нажмите «Остановить» ещё раз.")
+            try:
+                self._stopper(pid, timeout=timeout)
+            except ProcessError as exc:
+                raise RemoteModeError(f"Не удалось остановить удалённый режим: {exc}") from exc
+        return not any(self._alive(pid) and still_same(self._processes, server, pid)
+                       for pid in order)
+
     def _log_tail(self, lines: int = 6) -> str:
         """Хвост журнала процесса (stderr serve-http: причина отказа). Сервер не пишет в журнал
         токен -- параметр ``token`` в адресе вырезается до access-лога, ref не секрет."""
@@ -382,44 +582,112 @@ class RemoteModeController:
         except Exception:  # noqa: BLE001
             return None
 
-    def token_present(self, *, fresh: bool = False) -> bool:
-        """Есть ли токен в хранилище, которое читает ``serve-http`` (спрашивает CLI BPMkit).
+    def token_state(self, *, fresh: bool = False, wait: float = _TOKEN_STATUS_WAIT_S) -> str:
+        """Есть ли токен в хранилище, которое читает ``serve-http`` (спрашивает CLI BPMkit):
+        ``present`` | ``absent`` | ``checking`` (ответа ещё нет) | ``unknown`` (узнать не удалось).
 
-        ``fresh`` -- мимо кэша (перед запуском). CLI не найден -- ``False`` (запустить всё равно
-        нечем). CLI не умеет ``remote-token --status`` (старая сборка) -- прежняя проверка по
-        хранилищу standkit."""
+        Проверка -- один фоновый процесс на диспетчер; вызов ждёт её не дольше ``wait`` секунд и
+        до ответа отдаёт прошлое известное состояние. ``fresh`` (перед запуском) верит кэшу
+        только в «есть»: пропажу токена ``serve-http`` заметит сам, а «нет» могло устареть.
+        По той же причине ``fresh`` не верит «нет» от проверки, начатой до его вызова: токен
+        могли создать (кнопкой или командой в терминале), пока она шла, -- проверяет заново."""
         ref = str(self.config.remote_token_ref or "").strip()
         if not ref:
-            return False
+            return TOKEN_ABSENT
         if self._has_secret_override is not None:
-            return bool(self._has_secret_override(ref))
+            return TOKEN_PRESENT if self._has_secret_override(ref) else TOKEN_ABSENT
         cli = self._cli_or_none()
         if not cli:
-            return False
+            return TOKEN_UNKNOWN
         key = (tuple(cli), ref)
-        now = time.monotonic()
-        if not fresh:
+        asked = time.monotonic()
+        while True:
+            probe = None
+            created = False
             with _TOKEN_CACHE_LOCK:
                 hit = _TOKEN_CACHE.get(key)
-            if hit is not None and now - hit[0] < _TOKEN_CACHE_TTL_S:
-                return hit[1]
-        rc, _out, _err = self._cli_runner(
-            list(cli) + ["setup", "remote-token", "--status", "--ref", ref],
-            None, _TOKEN_CLI_TIMEOUT_S)
-        if rc == 0:
-            present = True
-        elif rc == 1:
-            present = False
-        else:
-            present = bool(_default_has_secret(ref))
+                if hit is not None and time.monotonic() - hit[0] < _TOKEN_TTL_S[hit[1]]:
+                    if not fresh or hit[1] == TOKEN_PRESENT:
+                        return hit[1]
+                last = hit[1] if hit is not None and not fresh else TOKEN_CHECKING
+                # Пока токен создаётся, проверять нечего: лишний процесс только замедлит запись.
+                if fresh or not _TOKEN_WRITE_LOCK.locked():
+                    probe = _TOKEN_PROBES.get(key)
+                    if probe is None:
+                        probe = _TOKEN_PROBES[key] = _TokenProbe()
+                        created = True
+            if probe is None:
+                return last
+            if created:
+                threading.Thread(target=self._run_token_probe, args=(key, probe),
+                                 name="remote-token-status", daemon=True).start()
+            if not probe.done.wait(max(0.0, asked + wait - time.monotonic())):
+                return last
+            with _TOKEN_CACHE_LOCK:
+                own = probe.started is not None and probe.started >= asked
+                if not probe.stale and (not fresh or own or probe.state == TOKEN_PRESENT):
+                    if fresh and probe.state == TOKEN_ABSENT:
+                        warned = bool((self._read_absent_marker() or {}).get("warned"))
+                        self._write_absent_marker(warned=warned)
+                    return probe.state
+            # Ответ чужой старой проверки не годится: следующий виток запускает свою.
+
+    def _status_tail(self, ref: str) -> list:
+        """Команда CLI «есть ли секрет»: rc 0 -- есть, 1 -- нет (JSON)."""
+        return ["setup", "remote-token", "--status", "--ref", ref]
+
+    def _run_token_probe(self, key: tuple, probe: _TokenProbe) -> None:
+        cli, ref = key
+        state = TOKEN_UNKNOWN
+        try:
+            with _TOKEN_RUN_LOCK:
+                if probe.stale:   # обесценена, пока ждала очереди: процесс не нужен
+                    return
+                probe.started = time.monotonic()
+                rc, out, _err = self._cli_runner(
+                    list(cli) + self._status_tail(ref),
+                    None, _TOKEN_CLI_TIMEOUT_S)
+            state = _token_state_from_cli(rc, out, ref)
+        except Exception:  # noqa: BLE001 - сбой проверки = «узнать не удалось»
+            state = TOKEN_UNKNOWN
+        finally:
+            with _TOKEN_CACHE_LOCK:
+                probe.state = state
+                if _TOKEN_PROBES.get(key) is probe:
+                    del _TOKEN_PROBES[key]
+                if not probe.stale:
+                    _TOKEN_CACHE[key] = (time.monotonic(), state)
+                    # даже если ответа уже никто не ждёт; метка другого ref не наша
+                    if state == TOKEN_PRESENT and self._read_absent_marker() is not None:
+                        self._clear_absent_marker()
+            probe.done.set()
+
+    def token_present(self, *, fresh: bool = False) -> bool:
+        """Токен точно есть. «Нет» и «не удалось узнать» различает ``token_state``."""
+        return self.token_state(fresh=fresh) == TOKEN_PRESENT
+
+    def _write_token(self, cli: list, argv_tail: list, env: Optional[dict]) -> tuple:
+        """Общая часть «Задать…»/«Сгенерировать»: ``(ok, текст отказа)``."""
+        ref = str(self.config.remote_token_ref).strip()
+        if not _TOKEN_WRITE_LOCK.acquire(blocking=False):
+            return False, "Токен уже создаётся: дождитесь окончания."
+        try:
+            rc, out, err = self._cli_runner(
+                list(cli) + ["setup", "remote-token"] + argv_tail, env, _TOKEN_WRITE_CLI_TIMEOUT_S)
+        finally:
+            _TOKEN_WRITE_LOCK.release()
+        # Одним куском: идущая проверка не успеет вернуть «нет» и метку между шагами.
         with _TOKEN_CACHE_LOCK:
-            _TOKEN_CACHE[key] = (now, present)
-        if fresh:
-            if present:
-                self._clear_absent_marker()
-            elif rc in (0, 1):
-                self._write_absent_marker(warned=bool((self._read_absent_marker() or {}).get("warned")))
-        return present
+            _drop_token_state_locked()
+            self._clear_absent_marker()
+            if rc == 0:
+                _TOKEN_CACHE[(tuple(cli), ref)] = (time.monotonic(), TOKEN_PRESENT)
+        if rc == 0:
+            return True, ""
+        text = _cli_error_text(out, err)
+        if rc == -1:
+            text += " Токен мог успеть сохраниться: состояние проверяется заново."
+        return False, text
 
     def set_token(self, value: str) -> tuple:
         """Записать токен в хранилище BPMkit (кнопка «Задать…»): ``(ok, сообщение)``.
@@ -434,14 +702,9 @@ class RemoteModeController:
         if not cli:
             return False, ("Не найден BPMkit.exe: укажите путь в Настройки → Основные → «CLI BPMkit» "
                            "или установите BPMkit.")
-        rc, out, err = self._cli_runner(
-            list(cli) + ["setup", "remote-token", "--from-env", TOKEN_ENV_VAR, "--ref", ref, "--force"],
-            {TOKEN_ENV_VAR: str(value)}, _TOKEN_WRITE_CLI_TIMEOUT_S)
-        invalidate_token_cache()
-        self._clear_absent_marker()
-        if rc == 0:
-            return True, "Токен сохранён в хранилище секретов BPMkit."
-        return False, _cli_error_text(out, err)
+        ok, error = self._write_token(
+            cli, ["--from-env", TOKEN_ENV_VAR, "--ref", ref, "--force"], {TOKEN_ENV_VAR: str(value)})
+        return ok, "Токен сохранён в хранилище секретов BPMkit." if ok else error
 
     def generate_token(self, *, force: bool = False) -> tuple:
         """Создать токен командой CLI (``setup remote-token --generate``): ``(ok, сообщение)``.
@@ -455,15 +718,9 @@ class RemoteModeController:
         if not cli:
             return False, ("Не найден BPMkit.exe: укажите путь в Настройки → Основные → «CLI BPMkit» "
                            "или установите BPMkit.")
-        argv = list(cli) + ["setup", "remote-token", "--generate", "--ref", ref]
-        if force:
-            argv.append("--force")
-        rc, out, err = self._cli_runner(argv, None, _TOKEN_WRITE_CLI_TIMEOUT_S)
-        invalidate_token_cache()
-        self._clear_absent_marker()
-        if rc == 0:
-            return True, "Токен создан и сохранён в хранилище секретов BPMkit."
-        return False, _cli_error_text(out, err)
+        ok, error = self._write_token(
+            cli, ["--generate", "--ref", ref] + (["--force"] if force else []), None)
+        return ok, "Токен создан и сохранён в хранилище секретов BPMkit." if ok else error
 
     # --- состояние ---
 
@@ -474,7 +731,13 @@ class RemoteModeController:
         pid = state["pid"]
         if self._alive(pid) and self._is_ours(pid, state):
             return pid
-        # pid мёртв либо переиспользован ЧУЖИМ процессом: состояние устарело.
+        # pid мёртв либо переиспользован ЧУЖИМ процессом: состояние устарело. Умер вскоре после
+        # старта -- это отказ запуска: причину показываем, пока режим не запустят снова.
+        if time.time() - float(state.get("started") or 0) < _EARLY_EXIT_S:
+            tail = self._log_tail()
+            _LAST_EXIT[str(self._state_file())] = (
+                "Сервер удалённого режима завершился сразу после запуска."
+                + (f" Журнал: {tail}" if tail else ""))
         self._clear_state()
         return None
 
@@ -482,65 +745,82 @@ class RemoteModeController:
         """Тот ли это процесс, что мы запускали. pid после перезагрузки/завершения может достаться
         постороннему -- остановка по одному ``is_alive`` убила бы чужое. «Наш», если на
         сохранённом адресе отвечает /healthz BPMkit либо имя образа -- BPMkit/python. Не удалось
-        узнать образ -- считаем чужим (убить чужое хуже, чем показать «остановлен»)."""
-        host = state.get("host") or self.config.remote_host
-        port = state.get("port") or self.config.remote_port
-        try:
-            if self._probe(host, int(port)) is not None:
-                return True
-        except Exception:  # noqa: BLE001
-            pass
+        узнать образ -- считаем чужим (убить чужое хуже, чем показать «остановлен»).
+
+        Ответ /healthz сам по себе не доказательство: на том же порту может отвечать сервер
+        задачи «при входе», а pid из файла -- уже чужой. Поэтому время создания процесса должно
+        совпасть с записью, а известный посторонний образ -- отказ."""
+        created = process_create_time(pid)
+        started = float(state.get("started") or 0)
+        if created is not None and started and abs(created - started) > _CREATED_TOLERANCE_S:
+            return False
         try:
             image = (self._image_of(pid) or "").lower()
         except Exception:  # noqa: BLE001
             image = ""
-        return any(marker in image for marker in _IMAGE_MARKERS)
+        if image:
+            return any(marker in image for marker in _IMAGE_MARKERS)
+        host = state.get("host") or self.config.remote_host
+        port = state.get("port") or self.config.remote_port
+        try:
+            return self._probe(host, int(port)) is not None
+        except Exception:  # noqa: BLE001
+            return False
 
     def status(self) -> dict:
         """Снимок состояния для UI. Секретов нет: токен -- только факт наличия.
 
         ``state``: ``stopped`` | ``starting`` | ``running`` | ``unresponsive``
-        (процесс жив, порт не отвечает ``/healthz``)."""
+        (процесс жив, порт не отвечает ``/healthz``). ``origin`` -- кто поднял сервер:
+        ``dispatcher`` | ``task`` | ``other``; ``note`` -- пояснение для строки состояния."""
         cfg = self.config
         pid = self._live_pid()
-        state_row = self._read_state() if pid is not None else None
-        # Адрес для пробы -- тот, с которым процесс ЗАПУЩЕН (настройки могли поменяться после старта).
-        probe_host = (state_row or {}).get("host") or cfg.remote_host
-        probe_port = (state_row or {}).get("port") or cfg.remote_port
-        health = self._probe(probe_host, int(probe_port)) if pid is not None else None
+        origin, note, started = None, "", 0.0
+        # Адрес -- тот, с которым процесс ЗАПУЩЕН (настройки могли поменяться после старта).
+        host, port = str(cfg.remote_host).strip(), int(cfg.remote_port)
+        if pid is not None:
+            row = self._read_state() or {}
+            host, port = str(row.get("host") or host), int(row.get("port") or port)
+            started = float(row.get("started") or 0)
+            origin = "dispatcher"
+        else:
+            server = self._outside_server()
+            if server is not None:
+                pid, host, port = server.pid, server.host, server.port
+                started = server.processes[server.root].created
+                origin = "task" if server.by_task else "other"
+                note = self._outside_note(server)
+            else:
+                note = self._foreign_note()[1]
+        health = self._probe(host, port) if pid is not None else None
         if pid is None:
             state = "stopped"
         elif health is not None:
             state = "running"
         else:
-            started = float((state_row or {}).get("started") or 0)
-            state = "starting" if started and time.time() - started < 15 else "unresponsive"
+            state = ("starting" if started and time.time() - started < _STARTING_WINDOW_S
+                     else "unresponsive")
         ref = str(cfg.remote_token_ref or "").strip()
-        token_present = bool(ref) and self.token_present()
-        cli = None
-        try:
-            cli = self._cli_resolver()
-        except Exception:  # noqa: BLE001 - статус не падает из-за резолва
-            cli = None
-        cli_prefix = " ".join(f'"{p}"' if " " in p else p for p in cli) if cli else "BPMkit.exe"
-        token_cmd = f"{cli_prefix} setup remote-token --generate --show"
-        if ref and ref != DEFAULT_REMOTE_TOKEN_REF:
-            token_cmd += f" --ref {ref}"
+        token_state = self.token_state()
+        cli = self._cli_or_none()
         payload = {
             "state": state,
             "running": pid is not None,
             "healthy": health is not None,
             "pid": pid,
-            "url": connection_url(cfg),
-            "host": str(cfg.remote_host).strip(),
-            "port": int(cfg.remote_port),
+            "origin": origin,
+            "note": note,
+            "url": connection_url(replace(cfg, remote_host=host, remote_port=port)),
+            "host": host,
+            "port": port,
             "profile": str(cfg.remote_profile).strip(),
             "auth": (health or {}).get("auth"),
             "version": (health or {}).get("version"),
             "tools": (health or {}).get("tools"),
             "token_ref": ref,
-            "token_present": token_present,
-            "token_hint": token_cmd,
+            "token_present": token_state == TOKEN_PRESENT,
+            "token_state": token_state,
+            "token_hint": self._token_command(cli),
             "cli_found": bool(cli),
             "autostart": bool(cfg.remote_autostart),
             "log_path": str(self._log_file()),
@@ -549,7 +829,18 @@ class RemoteModeController:
             tail = self._log_tail()
             if tail:
                 payload["log_tail"] = tail
+        if state == "stopped" and _LAST_EXIT.get(str(self._state_file())):
+            payload["last_error"] = _LAST_EXIT[str(self._state_file())]
         return payload
+
+    def _token_command(self, cli: Optional[list]) -> str:
+        """Готовая команда создания токена для терминала."""
+        ref = str(self.config.remote_token_ref or "").strip()
+        prefix = " ".join(f'"{p}"' if " " in p else p for p in cli) if cli else "BPMkit.exe"
+        command = f"{prefix} setup remote-token --generate --show"
+        if ref and ref != DEFAULT_REMOTE_TOKEN_REF:
+            command += f" --ref {ref}"
+        return command
 
     # --- управление ---
 
@@ -566,6 +857,11 @@ class RemoteModeController:
             raise RemoteModeError(" ".join(problems))
         if self._live_pid() is not None:
             raise RemoteModeError("Удалённый режим уже запущен.")
+        server = self._outside_server()
+        if server is not None:
+            raise RemoteModeError(
+                f"Сервер уже работает на {server.host}:{server.port} ({self._outside_note(server)}). "
+                "Чтобы запустить его заново, сначала нажмите «Остановить».")
         # Порт может держать процесс, поднятый вне диспетчера (консоль, NSSM, планировщик).
         if self._probe(self.config.remote_host, int(self.config.remote_port)) is not None:
             raise RemoteModeError(
@@ -577,8 +873,10 @@ class RemoteModeController:
             raise RemoteModeError(
                 "Не найден BPMkit.exe: укажите путь в Настройки → Основные → «CLI BPMkit» "
                 "или установите BPMkit.")
-        if not self.token_present(fresh=True):
-            cmd = self.status()["token_hint"]
+        # Отказ -- только на точное «токена нет». Проверка не ответила -- запускаем: без токена
+        # serve-http не поднимется и сам назовёт причину в журнале.
+        if self.token_state(fresh=True, wait=_START_TOKEN_WAIT_S) == TOKEN_ABSENT:
+            cmd = self._token_command(cli)
             raise RemoteModeError(
                 f"Токен «{ref}» не найден в хранилище секретов BPMkit -- без него сервер не запустится. "
                 f"Нажмите «Сгенерировать токен» либо выполните команду: {cmd}")
@@ -589,6 +887,7 @@ class RemoteModeController:
         except ProcessError as exc:
             raise RemoteModeError(f"Не удалось запустить удалённый режим: {exc}") from exc
         self._write_state(pid)
+        _LAST_EXIT.pop(str(self._state_file()), None)
 
         healthy = False
         waited = 0.0
@@ -609,7 +908,8 @@ class RemoteModeController:
                                  url=connection_url(self.config), healthy=healthy)
 
     def stop(self, *, timeout: float = 10.0) -> bool:
-        """Останавливает процесс (мягко, с эскалацией -- ``standkit.platform.stop``).
+        """Останавливает процесс (мягко, с эскалацией -- ``standkit.platform.stop``), в том числе
+        поднятый задачей «при входе». Чужой сервер на порту -- ``RemoteModeError``, не остановка.
         ``True``, если на момент возврата процесса нет (в т.ч. его и не было)."""
         with _CONTROL_LOCK:
             return self._stop_locked(timeout)
@@ -618,6 +918,13 @@ class RemoteModeController:
         pid = self._live_pid()
         if pid is None:
             self._clear_state()
+            _LAST_EXIT.pop(str(self._state_file()), None)
+            server = self._outside_server()
+            if server is not None:
+                return self._stop_outside(server, timeout)
+            is_bpmkit, note = self._foreign_note()
+            if is_bpmkit:
+                raise RemoteModeError(note[0].upper() + note[1:] + ".")
             return True
         try:
             stopped = bool(self._stopper(pid, timeout=timeout))
@@ -625,6 +932,7 @@ class RemoteModeController:
             raise RemoteModeError(f"Не удалось остановить удалённый режим: {exc}") from exc
         if stopped or not self._alive(pid):
             self._clear_state()
+            _LAST_EXIT.pop(str(self._state_file()), None)   # опрос мог застать остановку
         return stopped
 
 
@@ -637,7 +945,7 @@ def autostart(config: HubConfig, **kwargs) -> Optional[str]:
         return None
     controller = RemoteModeController(config, **kwargs)
     try:
-        if controller._live_pid() is not None:
+        if controller._live_pid() is not None or controller._outside_server() is not None:
             return None
         marker = controller._read_absent_marker()
         if marker is not None:
@@ -646,13 +954,12 @@ def autostart(config: HubConfig, **kwargs) -> Optional[str]:
             # ручной запуск удалённого режима, если токен появился.
             if marker.get("warned"):
                 return None
-            controller._write_absent_marker(warned=True)
+            controller._mark_absence_warned()
             return ("токен удалённого режима не задан — автозапуск пропущен "
                     "(задайте токен в настройках удалённого режима)")
         controller.start()
     except RemoteModeError as exc:
-        if controller._read_absent_marker() is not None:
-            controller._write_absent_marker(warned=True)   # это и есть единственный WARNING
+        controller._mark_absence_warned()   # это и есть единственный WARNING
         return str(exc)
     except Exception as exc:  # noqa: BLE001 - автозапуск не роняет диспетчер
         return f"{type(exc).__name__}: {exc}"

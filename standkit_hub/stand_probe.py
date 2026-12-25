@@ -31,8 +31,10 @@ import string
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
+from standkit import health
+from standkit.models import ProbeState, Stand, normalize_server_url
 from standkit.secrets import SecretError, get_secret
 from standkit_hub import redis_min
 
@@ -633,6 +635,10 @@ def _db_password(params: dict) -> tuple[str, str]:
         pw = read_config_passwords(params.get("stand_dir"))["db"]
         if pw:
             return pw, "конфиг стенда"
+    # Хранилище BPMkit значение диспетчеру не отдаёт -- только факт наличия.
+    stored = params.get("_secret_stored")
+    if ref and callable(stored) and stored(ref):
+        return "", "BPMkit"
     return "", ""
 
 
@@ -676,6 +682,9 @@ def _db_checks(params: dict) -> list[dict]:
     dbname = str(params.get("db_name") or "").strip()
     if not user:
         rows.append(_check("db.login", "Вход в БД", "skip", "db_user не задан — вход не проверялся"))
+        return rows
+    if not password and source:
+        rows.append(_check("db.login", "Вход в БД", "skip", "пароль сохранён в хранилище BPMkit; вход с ним проверяет агент (stand_health)"))
         return rows
     if not password:
         rows.append(_check("db.login", "Вход в БД", "skip", "пароль не найден (секрет secret_ref_db пуст, из конфига не использован) — вход не проверялся"))
@@ -760,7 +769,21 @@ def _dir_checks(params: dict) -> list[dict]:
     return rows
 
 
-def test_connection(params: Any) -> dict:
+def _server_checks(params: dict) -> list[dict]:
+    record = {k: params.get(k) for k in ("server_url", "server_stand")}
+    url, error = normalize_server_url(record["server_url"])
+    if error:
+        return [_check("server.url", "Адрес сервера", "fail", error)]
+    status = health.check_server_stand(Stand.from_dict("__test__", {"transport": "server",
+                                                                    "server_url": url}))
+    if status.http == ProbeState.OK:
+        return [_check("server.healthz", "BPMkit Server", "ok",
+                       f"{url} отвечает; токен и имя стенда эта проверка не проверяет")]
+    return [_check("server.healthz", "BPMkit Server", "fail",
+                   status.details.get("http_reason") or "сервер не ответил")]
+
+
+def test_connection(params: Any, *, secret_stored: Optional[Callable[[str], bool]] = None) -> dict:
     """Кнопка «Тест»: построчные проверки введённых данных до сохранения.
 
     ``params`` — поля формы (transport, stand_dir, logs_dir, stand_host, stand_port,
@@ -768,12 +791,19 @@ def test_connection(params: Any) -> dict:
     принимаются: пароль БД берётся из хранилища секретов по ``secret_ref_db`` либо (если
     ``use_config_password``) серверным чтением конфига стенда и наружу не выводится.
 
+    ``secret_stored(ref)`` — есть ли секрет в хранилище BPMkit (его значение сюда не попадает).
+
     Возвращает ``{"ok": bool, "checks": [{id, label, status, message}]}``; ``ok`` —
     нет ни одной проверки со статусом ``fail`` (``warn``/``skip`` — не ошибка).
     """
     if not isinstance(params, dict):
         return {"ok": False, "checks": [_check("params", "Параметры", "fail", "ожидался объект с полями формы")]}
-    groups = [_dir_checks, _site_checks, _db_checks, _redis_checks]
+    params = dict(params, _secret_stored=secret_stored)
+    if str(params.get("transport") or "").strip().lower() == "server":
+        # С этой машины у стенда BPMkit Server проверяется только сам сервер (без токена).
+        groups = [_server_checks]
+    else:
+        groups = [_dir_checks, _site_checks, _db_checks, _redis_checks]
     with ThreadPoolExecutor(max_workers=len(groups)) as pool:
         futures = [pool.submit(g, params) for g in groups]
         checks: list[dict] = []

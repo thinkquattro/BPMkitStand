@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from typing import Optional
 
 try:
@@ -43,6 +44,16 @@ class SecretError(Exception):
 def _env_var_name(ref: str) -> str:
     safe = re.sub(r"[^A-Za-z0-9]", "_", ref).upper()
     return f"{_ENV_PREFIX}{safe}"
+
+
+def _no_keyring_text(action: str, ref: str) -> str:
+    """Почему нет хранилища и что делать. В exe-сборке диспетчера совет про pip ложный: exe
+    работает на своём Python и пакетов машины не видит."""
+    if getattr(sys, "frozen", False):
+        return (f"Невозможно {action} секрет '{ref}': у диспетчера из установщика нет своего "
+                f"хранилища секретов. Задайте переменную окружения {_env_var_name(ref)}.")
+    return (f"Невозможно {action} секрет '{ref}': пакет keyring не установлен. "
+            "Установите опциональную зависимость: pip install standkit[secrets]")
 
 
 def has_secret(ref: str) -> bool:
@@ -72,10 +83,7 @@ def set_secret(ref: str, value: str) -> None:
     Значение секрета никогда не логируется и не попадает в текст ошибки.
     """
     if not _HAS_KEYRING:
-        raise SecretError(
-            f"Невозможно задать секрет '{ref}': пакет keyring не установлен. "
-            "Установите опциональную зависимость: pip install standkit[secrets]"
-        )
+        raise SecretError(_no_keyring_text("задать", ref))
     try:
         keyring.set_password(_KEYRING_SERVICE, ref, value)
     except Exception as exc:
@@ -95,10 +103,7 @@ def delete_secret(ref: str) -> None:
     удаления).
     """
     if not _HAS_KEYRING:
-        raise SecretError(
-            f"Невозможно удалить секрет '{ref}': пакет keyring не установлен. "
-            "Установите опциональную зависимость: pip install standkit[secrets]"
-        )
+        raise SecretError(_no_keyring_text("удалить", ref))
     try:
         keyring.delete_password(_KEYRING_SERVICE, ref)
     except Exception as exc:

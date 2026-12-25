@@ -179,7 +179,18 @@ def _never_run_real_bpmkit_cli(monkeypatch):
     """Статус токена удалённого режима спрашивает BPMkit.exe -- в тестах реальный CLI не запускаем."""
     import standkit_hub.remote_mode as _rm
 
-    monkeypatch.setattr(_rm, "default_cli_runner", lambda argv, env=None, timeout=None: (1, "", ""))
+    monkeypatch.setattr(_rm, "default_cli_runner",
+                        lambda argv, env=None, timeout=None: (1, '{"ok": false, "present": false}', ""))
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _stand_secrets_stay_in_standkit(monkeypatch):
+    """На машине с установленным BPMkit.exe диспетчер хранит секреты стендов через него. В тестах
+    BPMkit «не найден», иначе прогон писал бы в настоящее хранилище; тест моста подставляет свой."""
+    import standkit_hub.bpmkit_secrets as _bs
+
+    monkeypatch.setattr(_bs, "resolve_cli", lambda config: None)
     yield
 
 
