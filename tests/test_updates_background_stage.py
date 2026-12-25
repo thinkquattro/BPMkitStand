@@ -18,6 +18,7 @@ import pytest
 
 import standkit_companion.__main__ as cli_module
 import standkit_companion.backend as backend_module
+import standkit_companion.releases as releases_module
 from standkit_companion.backend import BackendClient
 from standkit_companion.errors import ChannelError
 from standkit_hub import server as server_module
@@ -92,6 +93,51 @@ class TestBackgroundStage:
         assert done["running"] is False
         assert done["error"]["kind"] == "offline"
         assert r.status()["staging"]["error"]["kind"] == "offline"
+
+
+_BUTTONS = ("check_update", "stage_update", "stage_installer", "sync_patterns", "stage_hub",
+            "stage_skills", "apply_installer", "apply_update", "apply_hub", "rollback")
+
+
+def _press(runner, action):
+    out: dict = {}
+    thread = threading.Thread(target=lambda: out.update(res=runner.run_action(action)),
+                              daemon=True)
+    thread.start()
+    thread.join(3.0)
+    assert not thread.is_alive(), f"{action} ждёт конца скачивания"
+    return out["res"]
+
+
+class TestScheduledDownload:
+    @pytest.mark.parametrize("mode", ["notify", "auto"])
+    def test_planned_download_is_visible_and_buttons_answer_at_once(
+            self, tmp_path, monkeypatch, mode):
+        """плановый цикл качает под замком прогонов: ход виден, кнопки не виснут."""
+        log: list = []
+        gate = _Gate(log)
+        patch_cycles(monkeypatch, log,
+                     releases_check=Recorder("releases", log, result={
+                         "available": True, "target": "0.310.0", "latest": "0.310.0"}),
+                     releases_stage=gate)
+        if mode == "auto":  # `autoupdate` сперва берёт установщик -- на нём и стоим
+            monkeypatch.setattr(releases_module, "stage_installer", gate)
+        r = make_runner(tmp_path, settings_all_on(update_mode=mode))
+        tick = threading.Thread(target=r.run_due, daemon=True)
+
+        tick.start()
+        assert gate.started.wait(5.0), "плановый прогон не дошёл до скачивания"
+
+        status = r.status()["staging"]
+        assert status["running"] is True and status["version"] == "0.310.0"
+        for action in _BUTTONS:
+            assert _press(r, action)["reason"] == "staging_in_progress", action
+        assert gate.calls == 1
+
+        gate.release.set()
+        tick.join(10.0)
+        assert not tick.is_alive()
+        assert r.status()["staging"]["running"] is False
 
 
 class TestCliWaitsForDownload:

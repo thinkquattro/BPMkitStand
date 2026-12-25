@@ -4498,6 +4498,9 @@
     try {
       const data = await apiSend("POST", COMPANION_ACTION_PATHS.apply_hub, {});
       launched = (data && data.result) || {};
+      if (launched.reason === "staging_in_progress") {
+        toast("Скачивание уже идёт — дождитесь завершения и нажмите ещё раз");
+      }
     } catch (e) {
       // сервер сразу вызывает request_self_shutdown, поэтому ответ
       // может оборваться — ошибку нельзя писать в errorEl уже закрытого окна.
@@ -4577,8 +4580,14 @@
     try {
       const data = await apiSend("POST", COMPANION_ACTION_PATHS.apply_installer,
         { version: staged.version });
-      launched = (data && data.result) || {};
-      rememberPendingInstall(status, staged);
+      const result = (data && data.result) || {};
+      if (result.reason === "staging_in_progress") {
+        // Установщик не запускался: идёт скачивание — ждать перезапуска нечего.
+        toast("Скачивание уже идёт — дождитесь завершения и нажмите ещё раз");
+      } else {
+        launched = result;
+        rememberPendingInstall(status, staged);
+      }
     } catch (e) {
       setNote(errorEl, describeApiError(e));
       // отказ из-за прав — плашка с кнопкой перезапуска нужна сразу, даже если
@@ -6052,10 +6061,12 @@
     const line = byId("updates-check-status");
     if (!staging || !line) return;
     const version = String(staging.version || "").trim();
-    const label = version ? `версию ${version}` : "обновление";
+    const owner = staging.kind === "hub" ? " диспетчера"
+      : staging.kind === "skills" ? " скиллов" : "";
     if (staging.running) {
       stagingSeenRunning = true;
-      if (!companionBusy) line.textContent = `Доступна ${label} — скачиваем…`;
+      const found = version ? `Доступна версия${owner} ${version}` : `Доступна новая версия${owner}`;
+      if (!companionBusy) line.textContent = `${found} — скачиваем…`;
       if (!stagingPollTimer) {
         stagingPollTimer = setTimeout(() => {
           stagingPollTimer = null;
@@ -6067,9 +6078,10 @@
     if (!stagingSeenRunning || companionBusy) return;
     stagingSeenRunning = false;
     const reason = stagingErrorText(staging.error);
+    const label = version ? `версию${owner} ${version}` : `обновление${owner}`;
     line.textContent = reason
       ? `Не удалось скачать ${label}: ${reason}`
-      : `Версия ${version || "обновления"} скачана и проверена`;
+      : `Версия${owner} ${version || "обновления"} скачана и проверена`;
   }
 
   /** Итог «Проверить обновления» одной фразой: версия найдена / актуально. */
@@ -6106,7 +6118,7 @@
       } else {
         toast(COMPANION_ACTION_DONE[action] || "Готово");
       }
-      if (action === "check_update") {
+      if (action === "check_update" && (data.result || data).reason !== "staging_in_progress") {
         // Строка «Проверяем…» заменяется итогом проверки, а не молчит до перерисовки.
         const statusLine = byId("updates-check-status");
         if (statusLine) statusLine.textContent = checkUpdateOutcomeText(data);
