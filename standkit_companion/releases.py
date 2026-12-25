@@ -76,11 +76,15 @@
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -2058,6 +2062,82 @@ def staged_installer_info(state) -> Optional[dict]:
     return {key: value for key, value in record.items() if key != "sidecar"}
 
 
+#: Сколько живёт билет исхода: ожидание вкладки — до 10 минут, остальное — запас на
+#: медленный старт и сон машины.
+OUTCOME_TICKET_TTL_S = 15 * 60
+
+
+def issue_outcome_ticket(**facts) -> tuple:
+    """`(билет вкладке, запись в состояние)`: в состоянии лежит только SHA-256 билета
+    и факты, по которым потом определяется исход."""
+    ticket = secrets.token_urlsafe(32)
+    record = {"sha256": hashlib.sha256(ticket.encode("utf-8")).hexdigest(),
+              "issued_at": time.time(), **facts}
+    return ticket, record
+
+
+def ticket_matches(record, ticket: Optional[str]) -> bool:
+    """Билет тот самый и не просрочен."""
+    if not ticket or not isinstance(record, dict):
+        return False
+    digest = hashlib.sha256(str(ticket).encode("utf-8")).hexdigest()
+    if not hmac.compare_digest(digest, str(record.get("sha256") or "")):
+        return False
+    try:
+        age = time.time() - float(record.get("issued_at"))
+    except (TypeError, ValueError):
+        return False
+    return 0 <= age <= OUTCOME_TICKET_TTL_S
+
+
+def installer_outcome_by_ticket(state, ticket: Optional[str]) -> Optional[dict]:
+    """Исход запуска установщика для вкладки, чью сессию оборвал перезапуск:
+    `{state, reason}`, где `state` — `ok`/`failed`/`pending`/`unknown`. `None` — билет
+    неизвестен или просрочен.
+
+    Судим по факту: пока установщик работает — `pending`; отказ, записанный им в журнал,
+    или прежняя версия поставки на диске — `failed`; `ok` — версия поставки не старше
+    целевой. Установщик «ради диспетчера» (`for_hub`) версию поставки не меняет, поэтому
+    для него сверяется версия отвечающего диспетчера. Сверить не с чем — `unknown`."""
+    record = state.releases.get("installer_ticket")
+    if not ticket_matches(record, ticket):
+        return None
+
+    def _answer(value: str, reason: str = "") -> dict:
+        return {"state": value, "reason": reason}
+
+    try:
+        pid = int(record.get("pid") or 0)
+    except (TypeError, ValueError):
+        pid = 0
+    if pid > 0 and _launched_recently(record.get("launched_at"), None) and is_alive(pid):
+        return _answer("pending")
+
+    from .autoupdate import (_installer_needs_admin, _installer_refused_by_server,
+                             _installer_reported_partial)
+    log = record.get("log")
+    if _installer_needs_admin(log):
+        return _answer("failed", "нужны права администратора")
+    if _installer_reported_partial(log):
+        return _answer("failed", "установщик прервался посреди копирования файлов")
+
+    if record.get("for_hub"):
+        target, installed = str(record.get("standkit_version") or ""), _standkit_version
+        what = "диспетчера"
+    else:
+        target = str(record.get("version") or "")
+        installed = manifest_version(record.get("binary") or "") or ""
+        what = "поставки"
+    if not is_numeric_version(target) or not is_numeric_version(installed):
+        return _answer("unknown")
+    if compare_versions(installed, target) >= 0:
+        return _answer("ok")
+    if _installer_refused_by_server(log):
+        return _answer("failed", "работающий MCP-сервер не дал заменить файлы — "
+                                 "закройте Claude Desktop")
+    return _answer("failed", f"версия {what} осталась {installed}, ожидалась {target}")
+
+
 def apply_installer(state, ctx, *, target: Optional[str] = None,
                     swap_busy: bool = False) -> dict:
     """ЗАПУСТИТЬ подготовленный установщик — НЕ подменить им
@@ -2191,6 +2271,12 @@ def apply_installer(state, ctx, *, target: Optional[str] = None,
         "stdout_log": str(log_path),
         "swap_busy": bool(swap_busy),
     }
+    # Отдельно от `installer_launched`: по этой записи новый диспетчер отвечает вкладке,
+    # у которой после перезапуска нет сессии.
+    ticket, rel["installer_ticket"] = issue_outcome_ticket(
+        version=record.get("version"), standkit_version=record.get("standkit_version"),
+        for_hub=bool(record.get("for_hub")), pid=pid, launched_at=launched_at,
+        log=str(setup_log), binary=str(getattr(ctx, "binary_path", "") or ""))
     state.mark("releases", "ok",
                f"Установщик {record.get('version') or ''} запущен (pid={pid}) — "
                f"MCP, диспетчер и скиллы обновит он сам; диспетчер перезапустится "
@@ -2206,6 +2292,7 @@ def apply_installer(state, ctx, *, target: Optional[str] = None,
         "launched_at": launched_at,
         "log": str(setup_log),
         "stdout_log": str(log_path),
+        "outcome_ticket": ticket,
         "reason": "installer_launched",
     }
 
