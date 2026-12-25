@@ -731,6 +731,7 @@ def test_refused_manual_install_shows_elevation_warning_via_node(tmp_path):
         "let companionBusy = false, lastCompanionStatus = null, kind = '';",
         "let lastElevationData = {elevated: false, can_restart: true, install_needs_admin: false};",
         "const COMPANION_ACTION_PATHS = {}, COMPANION_ACTION_BUSY = {}, COMPANION_ACTION_REASONS = {};",
+        "const HUB_APPLY_WAIT_MS = 1000;",
         "const pendingInstaller = () => ({version: '1.5.130'}), pendingHubInstaller = () => null;",
         "const confirmPausedInstall = async () => true, styledConfirm = async () => true;",
         "const INSTALL_CLOSE_APPS_NOTE = '', INSTALL_CLOSE_APPS_DETAILS = '';",
@@ -762,6 +763,41 @@ def test_refused_manual_install_shows_elevation_warning_via_node(tmp_path):
                           encoding="utf-8", errors="replace", timeout=30)
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout) == [False, True, True, 0, True, True, 1, 'pending']
+
+
+@pytest.mark.skipif(NODE_BIN is None, reason="node недоступен в этой среде")
+def test_apply_hub_silent_server_ends_with_unconfirmed_overlay_via_node(tmp_path):
+    """GAP-2187: сервер принял apply-hub и молчит -- по пределу ожидания спиннер снят,
+    действия окна разблокированы, оверлей «не подтвердил» с «Проверить» без «не удалось»."""
+    import subprocess
+    js = _read_js()
+    limit = re.search(r"const HUB_APPLY_WAIT_MS = (\d+);", js)
+    assert limit and int(limit.group(1)) == 60000
+    script = "\n".join([
+        "async " + _extract_function(js, "applyHubFlow").removeprefix("async "),
+        "const errorEl = {textContent: ''}; const byId = () => errorEl;",
+        "let companionBusy = false, lastCompanionStatus = {};",
+        "const HUB_APPLY_WAIT_MS = 20;",
+        "const COMPANION_ACTION_PATHS = {}, COMPANION_ACTION_BUSY = {};",
+        "const styledConfirm = async () => true, describeApiError = (e) => e.message;",
+        "let spinner = false, locked = null, overlay = null, checked = 0;",
+        "const setButtonBusy = () => { spinner = true; }, clearButtonBusy = () => { spinner = false; };",
+        "const updateCompanionActions = () => { locked = companionBusy; };",
+        "const apiSend = () => new Promise(() => {});",
+        "const showInstallOverlay = (...a) => { overlay = a; }, closeUpdatesDialog = () => {};",
+        "const recheckHubAndReload = () => { checked++; };",
+        "(async () => { await applyHubFlow({}); overlay[4]();",
+        "  console.log(JSON.stringify({spinner, locked, checked, label: overlay[3],",
+        "    text: [overlay[0], overlay[1], overlay[5]].join(' ')})); })();"])
+    path = tmp_path / "apply_hub_silent.js"
+    path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([NODE_BIN, str(path)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    r = json.loads(proc.stdout)
+    assert (r["spinner"], r["locked"], r["checked"], r["label"]) == (False, False, 1, "Проверить")
+    assert "Диспетчер не подтвердил обновление" in r["text"]
+    assert "не удалось" not in r["text"].lower()
 
 
 def test_install_needs_admin_follows_install_dir_write_access(tmp_path, monkeypatch):
