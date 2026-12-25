@@ -82,3 +82,12 @@ def test_only_newest_unpublished_section_is_exempt():
     headers = ["0.12.36", "0.12.35", "0.12.9"]
     assert _releases_requiring_link(headers) == ["0.12.35"]
     assert _releases_requiring_link(["0.12.9"]) == []
+
+
+def test_package_version_has_changelog_section():
+    """Раздел выпущенной версии однажды пропал при ручном сведении CHANGELOG в мерже."""
+    with open(os.path.join(os.path.dirname(os.path.dirname(CHANGELOG)), "pyproject.toml"),
+              encoding="utf-8") as fh:
+        version = re.search(r'^version = "([^"]+)"', fh.read(), re.MULTILINE).group(1)
+    assert version in _HEADER.findall(_text()), (
+        "в docs/CHANGELOG.md нет раздела `## [{}]` -- версии из pyproject.toml".format(version))

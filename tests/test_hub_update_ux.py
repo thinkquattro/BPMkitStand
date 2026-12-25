@@ -767,7 +767,7 @@ def test_refused_manual_install_shows_elevation_warning_via_node(tmp_path):
 
 @pytest.mark.skipif(NODE_BIN is None, reason="node недоступен в этой среде")
 def test_apply_hub_silent_server_ends_with_unconfirmed_overlay_via_node(tmp_path):
-    """GAP-2187: сервер принял apply-hub и молчит -- по пределу ожидания спиннер снят,
+    """Сервер принял apply-hub и молчит -- по пределу ожидания спиннер снят,
     действия окна разблокированы, оверлей «не подтвердил» с «Проверить» без «не удалось»."""
     import subprocess
     js = _read_js()
@@ -801,8 +801,13 @@ def test_apply_hub_silent_server_ends_with_unconfirmed_overlay_via_node(tmp_path
 
 
 def test_install_needs_admin_follows_install_dir_write_access(tmp_path, monkeypatch):
-    """Права нужны, только если каталог установки не пишется без повышения."""
+    """Права нужны, если каталог установки не пишется без повышения либо установка
+    «для всех» -- тогда даже при каталоге, открытом на запись."""
     from standkit_hub import server
+    monkeypatch.setattr(server._installed_exe, "is_machine_install_only", lambda: True)
+    monkeypatch.setattr(server._installed_exe, "install_dirs", lambda: [str(tmp_path)])
+    assert server._install_needs_admin() is True
+    monkeypatch.setattr(server._installed_exe, "is_machine_install_only", lambda: False)
     monkeypatch.setattr(server._installed_exe, "install_dirs", lambda: [str(tmp_path)])
     assert server._install_needs_admin() is False
     assert list(tmp_path.iterdir()) == []

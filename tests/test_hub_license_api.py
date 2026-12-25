@@ -881,7 +881,7 @@ def test_store_saves_without_network_and_activates_in_background(cli_path, tmp_p
 def test_store_falls_back_for_mcp_without_no_activate(cli_path, tmp_path, monkeypatch):
     """MCP старше флага отвечает отказом argparse -- один повтор прежним вызовом
     (активация синхронно, как раньше); фоновая активация не запускается.
-    GAP-1863: строка отказа стоит после usage длиннее обрезки показа (300 знаков)."""
+    Строка отказа стоит после usage длиннее обрезки показа (300 знаков)."""
     monkeypatch.setattr(license_api, "bpmkit_config_dir", lambda: tmp_path / "cfg")
     started = []
     monkeypatch.setattr(license_api, "start_background_activation",
