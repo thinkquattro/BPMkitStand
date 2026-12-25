@@ -4232,6 +4232,7 @@
     const deadline = startedAt + INSTALL_WAIT_MS;
     let oldHubGone = false;
     let unauthorizedSince = 0;
+    let outcome = { state: "unknown", reason: "" };
     while (Date.now() < deadline) {
       await sleep(INSTALL_POLL_MS);
       if (!oldHubGone) {
@@ -4283,16 +4284,46 @@
       }
       if (probe === "unauthorized") {
         if (!unauthorizedSince) unauthorizedSince = Date.now();
-        if (Date.now() - unauthorizedSince > INSTALL_SESSION_WAIT_MS) {
-          showInstallOverlay(
-            "Обновление установлено — диспетчер открылся в новой вкладке.",
-            "Эту вкладку можно закрыть.",
-            true, "", null,
-            "Если новой вкладки нет — откройте дашборд ярлыком «BPMkit — диспетчер стендов»."
-          );
-          return;
-        }
+        // Перезапуск диспетчера — ещё не успех: судим по исходу установки.
+        outcome = await readHubUpdateOutcome(launch);
+        if (outcome.state === "failed") break;
+        if (Date.now() - unauthorizedSince > INSTALL_SESSION_WAIT_MS &&
+            outcome.state !== "pending") break;
       }
+    }
+    if (outcome.state === "failed") {
+      // установки не было — после перезагрузки не подводить ей итог как удачной.
+      try {
+        sessionStorage.removeItem(INSTALL_PENDING_KEY);
+      } catch (e) {
+        // хранилище запрещено — записи там и нет
+      }
+      const failedDetails = `Причина: ${outcome.reason || "неизвестна"}. ${logHint}`.trim();
+      showInstallOverlay(
+        "Обновление не установлено.",
+        "Закройте Claude Desktop, откройте диспетчер ярлыком и повторите «Установить».",
+        true, "Проверить",
+        () => recheckHubAndReload("Обновление не установлено.", failedDetails),
+        failedDetails
+      );
+      return;
+    }
+    if (unauthorizedSince) {
+      if (outcome.state === "ok") {
+        showInstallOverlay(
+          "Обновление установлено — диспетчер открылся в новой вкладке.",
+          "Эту вкладку можно закрыть.",
+          true, "", null,
+          "Если новой вкладки нет — откройте дашборд ярлыком «BPMkit — диспетчер стендов»."
+        );
+        return;
+      }
+      const title = "Диспетчер перезапущен, но установилось ли обновление, неизвестно.";
+      const details = ("Откройте диспетчер ярлыком «BPMkit — диспетчер стендов» и проверьте " +
+        `версию в «О программе». ${logHint}`).trim();
+      showInstallOverlay(title, "Нажмите «Проверить».", true, "Проверить",
+        () => recheckHubAndReload(title, details), details);
+      return;
     }
     showInstallOverlay(
       "Не дождались перезапуска диспетчера после установки.",
