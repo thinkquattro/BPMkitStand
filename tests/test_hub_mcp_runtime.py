@@ -169,13 +169,17 @@ let lastLicense = null, lastCompanionStatus = null, lastMcpOverview = null;
 let mcpOverviewBusy = false;
 const LICENSE_STATE_LABELS = {}, LICENSE_CHANNEL_STATUSES = [];
 const renderMcpHosts = () => {}, refreshRemoteStatus = () => {}, describeApiError = String;
-const server = { procs: [] };
+const server = { procs: [], hang: false };
 const calls = [];
 const statusBody = () => ({ state: { releases: { current_version: "1.5.207", mcp_runtime: {
   state: server.procs.length ? "running" : "not_running", count: server.procs.length,
   hosts: server.procs.map((p) => p.host_label), stale: [], processes: server.procs.slice(),
   running_version: server.procs.length ? server.procs[0].version : null } } } });
+const apiSend = async () => { server.procs = []; server.hang = true; return { message: "" }; };
+const setButtonBusy = () => {}, clearButtonBusy = () => {};
 const apiGet = async (path) => { calls.push(path);
+  // overview с истёкшим кэшем ждёт CLI: ответа нет
+  if (server.hang && path.startsWith("/api/mcp/overview")) await new Promise(() => {});
   return path.startsWith("/api/mcp/overview")
     ? { processes: server.procs.slice(), processes_known: true } : statusBody(); };
 // Как настоящий renderCompanionStatus: запоминает статус и перерисовывает чип и раздел.
@@ -200,18 +204,23 @@ const cursor = { pid: 7, version: "1.5.207", host_label: "Cursor", host_id: "cur
 
 def test_pane_and_chip_take_fresher_overview_than_polled_status(tmp_path):
     """GAP-2027: хост запущен после опроса статуса -- свежий overview главнее прошлого статуса."""
-    out = _run_pane(tmp_path, """
+    real = _js_function(_APP_JS.read_text(encoding="utf-8"), "renderCompanionStatus")
+    out = _run_pane(tmp_path, real.replace("renderCompanionStatus", "realRender", 1) + """
   await refreshCompanionStatus({ quiet: true });
   server.procs = [cursor];
   await refreshMcpOverview(false);
   const fresh = shown();
   server.procs = [];
   await refreshCompanionStatus({ quiet: true });
-  console.log(JSON.stringify({ fresh, later: shown() }));
+  const later = shown();
+  const applied = lastCompanionStatus;
+  try { realRender({ late: true }, 1); } catch (e) { /* дальше первых строк не идём */ }
+  console.log(JSON.stringify({ fresh, later, keptNewer: lastCompanionStatus === applied }));
 """)
     assert out["fresh"] == {"card": "1.5.207", "chip": "MCP 1.5.207 · работает в 1 хосте"}
     # более поздний статус канала в свою очередь главнее прежнего overview
     assert out["later"] == {"card": "не запущен", "chip": "MCP 1.5.207 · не запущен"}
+    assert out["keptNewer"], "поздно пришедший старый ответ статуса не затирает новый"
 
 
 def test_opening_section_and_refresh_button_ask_processes_anew(tmp_path):
@@ -223,8 +232,13 @@ def test_opening_section_and_refresh_button_ask_processes_anew(tmp_path):
   const opened = shown();
   setupMcpPane(); server.procs = []; calls.length = 0;
   byId("mcp-hosts-refresh-btn").listeners.click(); await tick();
-  console.log(JSON.stringify({ opened, after: shown(), calls: calls.sort() }));
+  const after = shown(), asked = calls.slice().sort();
+  server.procs = [cursor]; await refreshCompanionStatus({ quiet: true });
+  byId("mcp-restart-btn").listeners.click(); await tick();
+  console.log(JSON.stringify({ opened, after, calls: asked, restarted: shown() }));
 """)
     assert out["opened"]["card"] == "1.5.207"
     assert out["after"]["chip"] == "MCP 1.5.207 · не запущен"
     assert out["calls"] == ["/api/companion/status", "/api/mcp/overview?force=1"]
+    # после «Перезапустить MCP» завершённый процесс не висит, пока overview ждёт CLI
+    assert out["restarted"]["card"] == "не запущен"

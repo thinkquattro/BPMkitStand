@@ -5293,8 +5293,8 @@
       } finally {
         clearButtonBusy(restart);
       }
-      await refreshMcpOverview(false);
-      refreshCompanionStatus({ quiet: true });
+      // оба запроса сразу: overview ждёт CLI, а завершённый процесс не должен висеть
+      refreshMcpSection(false);
     });
     // Один фрагмент для подключения по сети (родной http: Claude Code, Cursor, VS Code и
     // другие хосты, умеющие URL); токен -- заглушкой, его копирует отдельная кнопка.
@@ -5990,6 +5990,7 @@
   }
 
   function renderCompanionStatus(status, asked) {
+    if (asked && asked < companionStatusSeq) return; // поздний ответ на более ранний запрос
     lastCompanionStatus = status;
     // Без номера -- ответ действия над каналом: он свежий на момент прихода.
     companionStatusSeq = asked || ++mcpDataSeq;
