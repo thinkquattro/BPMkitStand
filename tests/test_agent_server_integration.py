@@ -86,6 +86,24 @@ def _request(base_url: str, path: str, *, token: str | None = None, method: str 
         return exc.code, json.loads(exc.read().decode("utf-8"))
 
 
+def _read_audit_log(audit_path, *, expected_lines: int, timeout: float = 5.0) -> str:
+    """Весь аудит-лог после появления ``expected_lines`` дописанных строк.
+
+    Сервер пишет запись уже после отправки ответа, поэтому клиент может
+    получить ответ раньше, чем строка окажется в файле.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        content = audit_path.read_text(encoding="utf-8") if audit_path.exists() else ""
+        if content.count("\n") >= expected_lines:
+            return content
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"в аудит-логе {content.count(chr(10))} строк из {expected_lines} за {timeout}s: {content!r}"
+            )
+        time.sleep(0.05)
+
+
 def test_no_token_is_unauthorized(tmp_path):
     base_url, _ = _start_agent(tmp_path)
     status, _ = _request(base_url, "/stands")
@@ -173,15 +191,7 @@ def test_audit_log_records_denied_and_ok_without_leaking_token(tmp_path):
     _request(base_url, "/stands", token="wrong-token-value")
     _request(base_url, "/stands", token="control-tok")
 
-    # Даём файловому хендлеру логгера время сбросить буфер на диск.
-    deadline = time.monotonic() + 3.0
-    content = ""
-    while time.monotonic() < deadline:
-        if audit_path.exists():
-            content = audit_path.read_text(encoding="utf-8")
-            if content.strip():
-                break
-        time.sleep(0.05)
+    content = _read_audit_log(audit_path, expected_lines=2)
 
     assert "wrong-token-value" not in content
     assert "control-tok" not in content  # сам токен не пишется, только identity-скоуп
