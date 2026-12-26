@@ -140,7 +140,7 @@
       pane.classList.toggle("active", pane.dataset.pane === name);
     });
     if (name === "mcp") {
-      refreshMcpOverview(false);
+      refreshMcpSection(false);
       refreshRemoteStatus();
     }
   }
@@ -5022,21 +5022,48 @@
     };
   }
 
-  /** Сводка для чипа: из статуса канала, иначе из раздела «MCP-сервер» (свободная редакция). */
+  // Свежесть двух источников о процессах MCP: номер момента, когда каждый СПРОШЕН.
+  // Статус канала опрашивается раз в 5 минут, поэтому он не главнее более позднего overview.
+  let mcpDataSeq = 0;
+  let companionStatusSeq = 0;
+  let mcpOverviewSeq = 0;
+
+  /** Сводка mcp_runtime по процессам из overview (то же, что runtime_summary на сервере). */
+  function mcpRuntimeFromProcesses(processes, installed) {
+    const hosts = [];
+    const stale = [];
+    processes.forEach((p) => {
+      const label = p.host_label || "неизвестный хост";
+      if (hosts.indexOf(label) < 0) hosts.push(label);
+      if (installed && p.version && compareVersions(installed, p.version) > 0) {
+        stale.push({ host: label, version: p.version, pid: p.pid });
+      }
+    });
+    let state = "running";
+    if (!processes.length) state = "not_running";
+    else if (stale.length) state = "stale";
+    let running = null;
+    if (stale.length) running = stale[0].version;
+    else if (processes.length) running = processes[0].version;
+    return { state, count: processes.length, hosts, stale, running_version: running, processes };
+  }
+
+  /** Где работает MCP по самому свежему источнику; null -- не знает ни один. */
+  function currentMcpRuntime(rel, installed) {
+    const polled = rel.mcp_runtime || null;
+    const ov = lastMcpOverview;
+    if (ov && ov.processes_known && (!polled || mcpOverviewSeq > companionStatusSeq)) {
+      return mcpRuntimeFromProcesses(ov.processes || [], installed);
+    }
+    return polled;
+  }
+
+  /** Сводка для чипа и раздела: свежие процессы плюс установленная версия. */
   function mcpChipModel() {
     const rel = releasesBlock(lastCompanionStatus);
     const lic = lastLicense || {};
     const installed = String(rel.current_version || lic.mcp_version || "").trim();
-    let rt = rel.mcp_runtime || null;
-    if (!rt && lastMcpOverview && lastMcpOverview.processes_known) {
-      const procs = lastMcpOverview.processes || [];
-      rt = {
-        state: procs.length ? "running" : "not_running",
-        count: procs.length,
-        running_version: procs.length ? procs[0].version : null,
-        stale: [],
-      };
-    }
+    const rt = currentMcpRuntime(rel, installed);
     if (!rt) return null;
     return { rt, installed };
   }
@@ -5081,10 +5108,12 @@
   async function refreshMcpOverview(force) {
     if (mcpOverviewBusy) return;
     mcpOverviewBusy = true;
+    const asked = ++mcpDataSeq;
     const err = byId("mcp-hosts-error");
     try {
       const data = await apiGet(`/api/mcp/overview${force ? "?force=1" : ""}`);
       lastMcpOverview = data;
+      mcpOverviewSeq = asked;
       if (err) err.textContent = (data.hosts && !data.hosts.ok && data.hosts.error) || "";
     } catch (e) {
       if (err) err.textContent = describeApiError(e);
@@ -5112,11 +5141,9 @@
     setMcpCard("mcp-installed", installed || "неизвестна", installed ? "" : "is-muted",
       installed ? "" : "укажите CLI BPMkit в разделе «Основные»");
 
-    const ov = lastMcpOverview || {};
-    const rt = rel.mcp_runtime || null;
-    const procs = rt ? rt.processes || [] : ov.processes || [];
-    const known = rt ? true : !!ov.processes_known;
-    if (!known) {
+    const rt = currentMcpRuntime(rel, installed);
+    const procs = rt ? rt.processes || [] : (lastMcpOverview || {}).processes || [];
+    if (!rt) {
       setMcpCard("mcp-running", "нет данных", "is-muted", "процессы MCP видны с каналом обновлений");
     } else if (!procs.length) {
       setMcpCard("mcp-running", "не запущен", "is-muted",
@@ -5135,7 +5162,7 @@
       [lic.tier_label || lic.tier, lic.licensee].filter(Boolean).join(", "));
 
     const note = byId("mcp-state-note");
-    const view = mcpRuntimeView(rel);
+    const view = mcpRuntimeView({ mcp_runtime: rt, current_version: installed });
     if (note) {
       note.hidden = !view.line;
       note.textContent = view.line;
@@ -5244,9 +5271,16 @@
     });
   }
 
+  /** Открытие раздела и «Обновить»: процессы спрашиваются заново обоими путями. Статус
+   *  канала отвечает быстро, overview ждёт список хостов от CLI. */
+  function refreshMcpSection(force) {
+    refreshCompanionStatus({ quiet: true });
+    refreshMcpOverview(force);
+  }
+
   function setupMcpPane() {
     const refresh = byId("mcp-hosts-refresh-btn");
-    if (refresh) refresh.addEventListener("click", () => refreshMcpOverview(true));
+    if (refresh) refresh.addEventListener("click", () => refreshMcpSection(true));
     const restart = byId("mcp-restart-btn");
     if (restart) restart.addEventListener("click", async () => {
       const msg = byId("mcp-action-msg");
@@ -5955,8 +5989,10 @@
     }
   }
 
-  function renderCompanionStatus(status) {
+  function renderCompanionStatus(status, asked) {
     lastCompanionStatus = status;
+    // Без номера -- ответ действия над каналом: он свежий на момент прихода.
+    companionStatusSeq = asked || ++mcpDataSeq;
     companionAvailable = true;
     byId("updates-note").hidden = true;
 
@@ -6078,9 +6114,10 @@
     const errorEl = byId("updates-error");
     if (!errorEl) return;
     if (!quiet) errorEl.textContent = "";
+    const asked = ++mcpDataSeq;
     try {
       const data = await apiGet("/api/companion/status");
-      renderCompanionStatus(data);
+      renderCompanionStatus(data, asked);
     } catch (e) {
       if (e && e.status === 503 && e.data && e.data.edition === "free") {
         // Не ошибка: так свободная редакция сообщает, что канала здесь нет.
@@ -8483,6 +8520,10 @@
       if (companionAvailable && !updatesDialogIsOpen()) refreshCompanionStatus({ quiet: true });
       if (!updatesDialogIsOpen()) refreshSelfVersion({ quiet: true });
     }, COMPANION_BACKGROUND_POLL_MS);
+    // Хост с MCP открывают в другом окне: по возвращении сюда чип не ждёт фонового опроса.
+    window.addEventListener("focus", () => {
+      if (companionAvailable && !updatesDialogIsOpen()) refreshCompanionStatus({ quiet: true });
+    });
     setupUpdateNotifications();
     // Лицензия — тоже сразу: баннер «истекает через 3 дня» обязан появиться до
     // того, как человек что-то нажмёт, а не после захода в настройки.
