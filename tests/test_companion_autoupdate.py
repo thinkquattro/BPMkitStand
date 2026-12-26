@@ -25,12 +25,13 @@ from pathlib import Path
 
 import pytest
 
-from standkit_companion import autoupdate, releases
+from standkit_companion import autoupdate, releases, signature
 from standkit_companion.errors import ChannelError
 from standkit_companion.state import CompanionState
 from standkit_hub.config import CompanionSettings
 from tests.test_companion_installer_channel import _installer_meta, _installer_sidecar
-from tests.test_companion_releases import FakeClient, FakeCtx, _blob
+from tests.test_companion_releases import FakeClient, FakeCtx, _blob, _client, _sidecar
+from tests.test_companion_signature import OTHER_SEED
 
 NOW = "2026-10-20T12:00:00Z"
 
@@ -459,6 +460,131 @@ def test_execute_end_to_end_with_real_installer_channel(env, monkeypatch):
     assert launched["args"][0].endswith(filename)
     assert releases.SWAPBUSY_FLAG not in launched["args"], "сервер не запущен — без ключа"
     assert "/VERYSILENT" in launched["args"]
+
+
+def _damage(path) -> None:
+    """Испортить один байт, не меняя размера и PE-заголовка."""
+    data = bytearray(Path(path).read_bytes())
+    data[-1] ^= 0xFF
+    Path(path).write_bytes(bytes(data))
+
+
+@pytest.mark.parametrize("damage", ["byte", "no_pe_header", "outside_staging"])
+def test_execute_damaged_staged_installer_is_dropped_and_downloaded_again(env, monkeypatch,
+                                                                          damage):
+    """Испорченный на диске установщик не запускается, файл и запись снимаются,
+    следующий проход скачивает его заново и ставит. Файл вне папки подготовленных
+    не удаляется — снимается только запись."""
+    state, ctx, _binary, _marker = env
+    blob = _blob("1.3.20")
+    filename = "bpmkit-setup-1.3.20.exe"
+    client = FakeClient(_installer_meta("1.3.20", blob, filename=filename), blob,
+                        sidecar=_installer_sidecar(filename, blob))
+    launched = []
+
+    class _FakeProcess:
+        pid = 4545
+
+    monkeypatch.setattr("subprocess.Popen",
+                        lambda args, **kw: launched.append(list(args)) or _FakeProcess())
+
+    def run(mode="auto"):
+        return autoupdate.execute(state, _Session(client, ctx), _settings(update_mode=mode),
+                                  now=NOW, check=_check())
+
+    staged = Path(run("notify")["artifact"]["path"])
+    damaged = staged
+    record = state.releases["installer_staged"]
+    if damage == "outside_staging":
+        damaged = Path(ctx.workdir) / "staging" / ".." / filename
+        damaged.write_bytes(blob)
+        record["path"] = str(damaged)
+    if damage == "no_pe_header":
+        # сумма и подпись сходятся с записью, а исполняемого заголовка нет
+        headless = b"XX" + blob[2:]
+        damaged.write_bytes(headless)
+        record["sidecar"] = _installer_sidecar(filename, headless)
+        record["sha256"] = record["sidecar"]["sha256"]
+    else:
+        _damage(damaged)
+    state.save()
+    downloads = len(client.file_calls)
+
+    payload = run()
+
+    reason = "artifact_type_mismatch" if damage == "no_pe_header" else "integrity_mismatch"
+    assert (payload["ok"], payload["reason"]) == (False, reason)
+    assert launched == []
+    assert damaged.exists() == (damage == "outside_staging")
+    assert CompanionState.load(state.path).releases.get("installer_staged") is None
+    assert len(client.file_calls) == downloads
+
+    assert run()["decision"] == "applied"
+    assert len(client.file_calls) == downloads + 1
+    assert launched and staged.read_bytes() == blob
+
+
+def test_apply_staged_damaged_file_is_dropped_and_downloaded_again(env):
+    """Тот же ремонт на пути «только exe» (`apply_staged`)."""
+    state, ctx, binary, _marker = env
+    client, blob, _meta = _client("1.3.20")
+    staged = Path(releases.stage(client, state, ctx)["path"])
+    _damage(staged)
+
+    with pytest.raises(ChannelError) as excinfo:
+        releases.apply_staged(state, ctx)
+
+    assert excinfo.value.kind == "integrity_mismatch"
+    assert not staged.exists()
+    assert CompanionState.load(state.path).releases.get("staged") is None
+    downloads = len(client.file_calls)
+    releases.stage(client, state, ctx)
+    assert len(client.file_calls) == downloads + 1
+    assert releases.apply_staged(state, ctx)["applied"] is True
+    assert binary.read_bytes() == blob
+
+
+@pytest.mark.parametrize("refusal", ["artifact_signature_invalid", "busy_file"])
+@pytest.mark.parametrize("kind", ["installer", "exe"])
+def test_apply_refusal_without_damage_keeps_staged_file(env, monkeypatch, kind, refusal):
+    """Отказ подписи и файл, занятый другим процессом, повторным скачиванием не
+    лечатся — файл и запись остаются, следующий проход берёт их же."""
+    state, ctx, _binary, _marker = env
+    if kind == "installer":
+        blob = _blob("1.3.20")
+        filename = "bpmkit-setup-1.3.20.exe"
+        client = FakeClient(_installer_meta("1.3.20", blob, filename=filename), blob,
+                            sidecar=_installer_sidecar(filename, blob))
+        staged = releases.stage_installer(client, state, ctx, "1.3.20")
+        slot, apply, make_sidecar = "installer_staged", releases.apply_installer, _installer_sidecar
+    else:
+        def no_installer(*a, **k):
+            raise ChannelError("нет", kind="installer_not_available")
+
+        monkeypatch.setattr(releases, "stage_installer", no_installer)
+        client, blob, _meta = _client("1.3.20")
+        staged = releases.stage(client, state, ctx)
+        slot, apply, make_sidecar = "staged", releases.apply_staged, _sidecar
+    downloads = len(client.file_calls)
+    if refusal == "busy_file":
+        def locked(path):
+            raise PermissionError(13, "занят другим процессом", str(path))
+
+        monkeypatch.setattr(signature, "sha256_file", locked)
+        expected = "integrity_mismatch"
+    else:
+        state.releases[slot]["sidecar"] = make_sidecar(staged["filename"], blob,
+                                                       seed=OTHER_SEED)
+        expected = refusal
+
+    with pytest.raises(ChannelError) as excinfo:
+        apply(state, ctx)
+
+    assert excinfo.value.kind == expected
+    assert Path(staged["path"]).read_bytes() == blob
+    assert state.releases[slot]["path"] == staged["path"]
+    assert autoupdate._stage_artifact(client, state, ctx, _check(), "1.3.20")["reused"]
+    assert len(client.file_calls) == downloads
 
 
 def test_precheck_without_network():

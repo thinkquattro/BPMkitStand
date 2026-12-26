@@ -316,6 +316,19 @@ def _unlink_quietly(path: Path) -> None:
         pass
 
 
+def _discard_damaged(state, ctx, slot: str, path: Path, exc: ChannelError) -> None:
+    """Снять подготовленный файл, чьё содержимое испорчено: иначе каждый следующий проход
+    берёт его же, и обновление стоит до новой версии. Нечитаемый (занятый другим процессом)
+    файл приходит тем же `integrity_mismatch`, но с `OSError` в причине — он цел.
+    Путь берётся из файла состояния, поэтому удаляется только файл из папки подготовленных."""
+    if isinstance(exc.__cause__, OSError):
+        return
+    if _staging_dir(ctx).resolve() in path.resolve().parents:
+        _unlink_quietly(path)
+    state.releases[slot] = None
+    state.save()
+
+
 def manifest_version(binary) -> Optional[str]:
     """Версия поставки на диске по `manifest.json` корня установки (его пишет установщик,
     а подмена «только exe» и откат синхронизируют — `_sync_install_companions`).
@@ -1465,10 +1478,15 @@ def apply_staged(state, ctx, *, target: Optional[str] = None,
             kind="signature_not_available",
         )
     pubkey_raw = signature.decode_pubkey(getattr(ctx, "artifact_pubkey", ""))
-    verified = signature.verify_artifact(
-        src, sidecar, pubkey_raw,
-        expected_name=str(record.get("filename") or "") or None,
-        expected_sha256=_norm_hex(record.get("sha256")) or None)
+    try:
+        verified = signature.verify_artifact(
+            src, sidecar, pubkey_raw,
+            expected_name=str(record.get("filename") or "") or None,
+            expected_sha256=_norm_hex(record.get("sha256")) or None)
+    except ChannelError as exc:
+        if exc.kind == "integrity_mismatch":
+            _discard_damaged(state, ctx, "staged", src, exc)
+        raise
 
     dest = Path(str(target or getattr(ctx, "binary_path", "") or ""))
     if not str(dest):
@@ -2193,10 +2211,15 @@ def apply_installer(state, ctx, *, target: Optional[str] = None,
 
     sidecar = record.get("sidecar")
     pubkey_raw = signature.decode_pubkey(getattr(ctx, "artifact_pubkey", ""))
-    verified = signature.verify_artifact(
-        src, sidecar, pubkey_raw,
-        expected_name=record.get("filename"), expected_sha256=record.get("sha256"),
-        expected_kind="installer")
+    try:
+        verified = signature.verify_artifact(
+            src, sidecar, pubkey_raw,
+            expected_name=record.get("filename"), expected_sha256=record.get("sha256"),
+            expected_kind="installer")
+    except ChannelError as exc:
+        if exc.kind == "integrity_mismatch":
+            _discard_damaged(state, ctx, "installer_staged", src, exc)
+        raise
 
     try:
         with open(src, "rb") as fh:
@@ -2208,11 +2231,13 @@ def apply_installer(state, ctx, *, target: Optional[str] = None,
             kind="local_io",
         ) from None
     if head != _PE_MAGIC:
-        raise ChannelError(
+        exc = ChannelError(
             f"Подготовленный установщик {src.name} потерял PE-заголовок — установка не "
             f"запущена, обратитесь к издателю.",
             kind="artifact_type_mismatch",
         )
+        _discard_damaged(state, ctx, "installer_staged", src, exc)
+        raise exc
 
     # Тихий фоновый запуск БЕЗ консольного окна — через `standkit.platform.spawn_hidden`,
     # ЕДИНУЮ точку запуска процессов пакета: голый `subprocess.Popen` вне
