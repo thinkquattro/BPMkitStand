@@ -551,13 +551,21 @@
 
   // Режим модалки: "create" — «Зарегистрировать стенд», "edit" — «Изменить»
   // существующего (та же форма, POST /api/stand/update, имя не меняется).
-  const registerState = { mode: "create", name: null, hasDbSecret: false };
+  // session растёт при открытии и закрытии формы: запоздавший ответ прежней не применяется.
+  // dbPwTouched -- человек сам щёлкнул флажок пароля БД, его выбор не меняем.
+  const registerState = { mode: "create", name: null, hasDbSecret: false, dbPwTouched: false, session: 0 };
+
+  // Перечитывание состояния секрета, пока оно «проверяется»: пауза и предел попыток
+  // (с запасом больше таймаута CLI на сервере).
+  const DB_SECRET_RECHECK_MS = 2000;
+  const DB_SECRET_RECHECK_LIMIT = 90;
 
   const DEFAULT_DB_PORTS = { postgres: "5432", mssql: "" };
 
   function setRegisterMode(mode, name) {
     registerState.mode = mode;
     registerState.name = name || null;
+    registerState.session += 1;
     const edit = mode === "edit";
     document.getElementById("register-modal-title").textContent = edit
       ? `Изменить стенд ${name}`
@@ -572,6 +580,7 @@
   function resetRegisterAuxUi() {
     document.getElementById("register-probe-status").textContent = "";
     document.getElementById("register-pw-row").hidden = true;
+    registerState.dbPwTouched = false;
     setEngineField(null);
     const result = document.getElementById("register-test-result");
     result.hidden = true;
@@ -650,13 +659,50 @@
     }
     updateRegisterConditionalFields();
     // «проверяется» и «узнать не удалось» -- не «секрета нет»: молча его не перезаписываем.
-    const dbState = (data && data.db_secret_state) || (data && data.has_db_secret ? "present" : "absent");
+    const dbState = dbSecretState(data);
     registerState.hasDbSecret = dbState !== "absent";
     document.getElementById("register-legacy-secrets").hidden = !(data && data.legacy_secrets);
     if (data && data.has_db_secret) {
       document.getElementById("register-probe-status").textContent = "Секрет пароля БД в хранилище задан.";
     }
     overlay.hidden = false;
+    if (dbState === "checking") recheckDbSecret(name);
+  }
+
+  function dbSecretState(data) {
+    return (data && data.db_secret_state) || (data && data.has_db_secret ? "present" : "absent");
+  }
+
+  /** Состояние секрета выяснилось после открытия формы: флажок -- по правилу регистрации. */
+  function applyDbSecretState(state) {
+    registerState.hasDbSecret = state !== "absent";
+    const pwBox = document.getElementById("register-form").elements.namedItem("db_password_from_config");
+    if (!document.getElementById("register-pw-row").hidden && !registerState.dbPwTouched) {
+      pwBox.checked = !registerState.hasDbSecret;
+    }
+    const statusEl = document.getElementById("register-probe-status");
+    if (state === "present" && !statusEl.textContent) {
+      statusEl.textContent = "Секрет пароля БД в хранилище задан.";
+    }
+  }
+
+  async function recheckDbSecret(name) {
+    const session = registerState.session;
+    for (let attempt = 0; attempt < DB_SECRET_RECHECK_LIMIT; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, DB_SECRET_RECHECK_MS));
+      if (registerState.session !== session) return;
+      let data;
+      try {
+        data = await apiGet(`/api/stand/${encodeURIComponent(name)}/config`);
+      } catch (e) {
+        continue;
+      }
+      if (registerState.session !== session) return;
+      const state = dbSecretState(data);
+      if (state === "checking") continue;
+      applyDbSecretState(state);
+      return;
+    }
   }
 
   // --- секреты стенда в форме: «Задать…» и перенос из старого хранилища ---
@@ -681,7 +727,11 @@
     try {
       await apiSend("POST", `/api/secret/${encodeURIComponent(ref)}`, { value });
       input.value = ref;
-      if (kind === "db") registerState.hasDbSecret = true;
+      if (kind === "db") {
+        // секрет только что задан руками: прежняя проверка неактуальна, конфигом не перетираем
+        registerState.session += 1;
+        applyDbSecretState("present");
+      }
       paintSecretStatus(statusEl, "present");
     } catch (e) {
       statusEl.textContent = "";
@@ -730,6 +780,7 @@
   }
 
   function closeRegisterModal() {
+    registerState.session += 1;
     document.getElementById("register-modal-overlay").hidden = true;
   }
 
@@ -991,7 +1042,7 @@
     // -- флажок включён по умолчанию (один раз, при появлении строки; выбор человека при
     // повторной пробе не сбрасывается), КРОМЕ случая, когда секрет пароля БД уже лежит в
     // хранилище: перезаписывать его молча нельзя, там флажок включается руками.
-    if (pwRow.hidden) pwBox.checked = false;
+    if (pwRow.hidden) pwBox.checked = registerState.dbPwTouched = false;
     else if (pwWasHidden) pwBox.checked = !registerState.hasDbSecret;
     updateRegisterConditionalFields();
   }
@@ -1252,6 +1303,8 @@
       }
     });
     form.elements.namedItem("db_type").addEventListener("change", () => syncDbPortDefault(form));
+    form.elements.namedItem("db_password_from_config")
+      .addEventListener("change", () => { registerState.dbPwTouched = true; });
     setupFsBrowser();
 
     document.getElementById("register-stand-btn").addEventListener("click", openRegisterModal);
