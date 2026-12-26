@@ -203,7 +203,7 @@ const cursor = { pid: 7, version: "1.5.207", host_label: "Cursor", host_id: "cur
 
 
 def test_pane_and_chip_take_fresher_overview_than_polled_status(tmp_path):
-    """GAP-2027: хост запущен после опроса статуса -- свежий overview главнее прошлого статуса."""
+    """Хост запущен после опроса статуса -- свежий overview главнее прошлого статуса."""
     real = _js_function(_APP_JS.read_text(encoding="utf-8"), "renderCompanionStatus")
     out = _run_pane(tmp_path, real.replace("renderCompanionStatus", "realRender", 1) + """
   await refreshCompanionStatus({ quiet: true });
@@ -224,7 +224,7 @@ def test_pane_and_chip_take_fresher_overview_than_polled_status(tmp_path):
 
 
 def test_opening_section_and_refresh_button_ask_processes_anew(tmp_path):
-    """GAP-2027: открытие раздела и «Обновить» спрашивают процессы заново, а не ждут опроса."""
+    """Открытие раздела и «Обновить» спрашивают процессы заново, а не ждут опроса."""
     out = _run_pane(tmp_path, """
   await refreshCompanionStatus({ quiet: true });
   server.procs = [cursor];
