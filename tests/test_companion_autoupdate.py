@@ -469,9 +469,12 @@ def _damage(path) -> None:
     Path(path).write_bytes(bytes(data))
 
 
-def test_execute_damaged_staged_installer_is_dropped_and_downloaded_again(env, monkeypatch):
+@pytest.mark.parametrize("damage", ["byte", "no_pe_header", "outside_staging"])
+def test_execute_damaged_staged_installer_is_dropped_and_downloaded_again(env, monkeypatch,
+                                                                          damage):
     """Испорченный на диске установщик не запускается, файл и запись снимаются,
-    следующий проход скачивает его заново и ставит."""
+    следующий проход скачивает его заново и ставит. Файл вне папки подготовленных
+    не удаляется — снимается только запись."""
     state, ctx, _binary, _marker = env
     blob = _blob("1.3.20")
     filename = "bpmkit-setup-1.3.20.exe"
@@ -490,15 +493,30 @@ def test_execute_damaged_staged_installer_is_dropped_and_downloaded_again(env, m
                                   now=NOW, check=_check())
 
     staged = Path(run("notify")["artifact"]["path"])
-    _damage(staged)
+    damaged = staged
+    record = state.releases["installer_staged"]
+    if damage == "outside_staging":
+        damaged = Path(ctx.workdir) / "staging" / ".." / filename
+        damaged.write_bytes(blob)
+        record["path"] = str(damaged)
+    if damage == "no_pe_header":
+        # сумма и подпись сходятся с записью, а исполняемого заголовка нет
+        headless = b"XX" + blob[2:]
+        damaged.write_bytes(headless)
+        record["sidecar"] = _installer_sidecar(filename, headless)
+        record["sha256"] = record["sidecar"]["sha256"]
+    else:
+        _damage(damaged)
+    state.save()
     downloads = len(client.file_calls)
 
     payload = run()
 
-    assert (payload["ok"], payload["reason"]) == (False, "integrity_mismatch")
+    reason = "artifact_type_mismatch" if damage == "no_pe_header" else "integrity_mismatch"
+    assert (payload["ok"], payload["reason"]) == (False, reason)
     assert launched == []
-    assert not staged.exists()
-    assert CompanionState(state.path).releases.get("installer_staged") is None
+    assert damaged.exists() == (damage == "outside_staging")
+    assert CompanionState.load(state.path).releases.get("installer_staged") is None
     assert len(client.file_calls) == downloads
 
     assert run()["decision"] == "applied"
@@ -518,7 +536,7 @@ def test_apply_staged_damaged_file_is_dropped_and_downloaded_again(env):
 
     assert excinfo.value.kind == "integrity_mismatch"
     assert not staged.exists()
-    assert CompanionState(state.path).releases.get("staged") is None
+    assert CompanionState.load(state.path).releases.get("staged") is None
     downloads = len(client.file_calls)
     releases.stage(client, state, ctx)
     assert len(client.file_calls) == downloads + 1

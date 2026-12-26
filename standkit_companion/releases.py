@@ -316,13 +316,15 @@ def _unlink_quietly(path: Path) -> None:
         pass
 
 
-def _discard_damaged(state, slot: str, path: Path, exc: ChannelError) -> None:
+def _discard_damaged(state, ctx, slot: str, path: Path, exc: ChannelError) -> None:
     """Снять подготовленный файл, чьё содержимое испорчено: иначе каждый следующий проход
     берёт его же, и обновление стоит до новой версии. Нечитаемый (занятый другим процессом)
-    файл приходит тем же `integrity_mismatch`, но с `OSError` в причине — он цел."""
+    файл приходит тем же `integrity_mismatch`, но с `OSError` в причине — он цел.
+    Путь берётся из файла состояния, поэтому удаляется только файл из папки подготовленных."""
     if isinstance(exc.__cause__, OSError):
         return
-    _unlink_quietly(path)
+    if _staging_dir(ctx).resolve() in path.resolve().parents:
+        _unlink_quietly(path)
     state.releases[slot] = None
     state.save()
 
@@ -1483,7 +1485,7 @@ def apply_staged(state, ctx, *, target: Optional[str] = None,
             expected_sha256=_norm_hex(record.get("sha256")) or None)
     except ChannelError as exc:
         if exc.kind == "integrity_mismatch":
-            _discard_damaged(state, "staged", src, exc)
+            _discard_damaged(state, ctx, "staged", src, exc)
         raise
 
     dest = Path(str(target or getattr(ctx, "binary_path", "") or ""))
@@ -2216,7 +2218,7 @@ def apply_installer(state, ctx, *, target: Optional[str] = None,
             expected_kind="installer")
     except ChannelError as exc:
         if exc.kind == "integrity_mismatch":
-            _discard_damaged(state, "installer_staged", src, exc)
+            _discard_damaged(state, ctx, "installer_staged", src, exc)
         raise
 
     try:
@@ -2234,7 +2236,7 @@ def apply_installer(state, ctx, *, target: Optional[str] = None,
             f"запущена, обратитесь к издателю.",
             kind="artifact_type_mismatch",
         )
-        _discard_damaged(state, "installer_staged", src, exc)
+        _discard_damaged(state, ctx, "installer_staged", src, exc)
         raise exc
 
     # Тихий фоновый запуск БЕЗ консольного окна — через `standkit.platform.spawn_hidden`,
