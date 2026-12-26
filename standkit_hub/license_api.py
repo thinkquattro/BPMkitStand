@@ -167,7 +167,7 @@ class LicenseCliError(Exception):
     """
 
     def __init__(self, error: str, *, detail: str = "", status: int = 400,
-                 transient: bool = False) -> None:
+                 transient: bool = False, unknown_argument: bool = False) -> None:
         super().__init__(error)
         self.error = error
         self.detail = _clip(detail)
@@ -176,6 +176,9 @@ class LicenseCliError(Exception):
         #: отказом: состояние лицензии неизвестно, и повторять запрос на каждый тик
         #: UI значит каждый раз ждать впустую.
         self.transient = bool(transient)
+        #: argparse отверг подкоманду/флаг (MCP старше хаба). Ищется в ПОЛНОМ stderr:
+        #: в `detail` он обрезан, а строка отказа стоит после длинного usage.
+        self.unknown_argument = bool(unknown_argument)
 
     def to_dict(self) -> dict:
         out = {"ok": False, "error": self.error, "detail": self.detail}
@@ -303,22 +306,26 @@ def _run_json(settings, tail: Sequence[str], *, run: Optional[Callable] = None,
     else:
         rc, stdout, stderr = _default_run(argv, timeout=timeout)
     payload = _parse_json(stdout)
+    unknown = _has_unknown_marker(stderr)
     if payload is None:
         raise LicenseCliError(
             failure,
             detail=_clip(stderr) or f"код возврата {rc}, вывод не разобран как JSON",
             transient=(rc == -1),
+            unknown_argument=unknown,
         )
     if not payload.get("ok", True):
         raise LicenseCliError(
             str(payload.get("error") or failure),
             detail=_clip(str(payload.get("detail") or "")) or _clip(stderr),
+            unknown_argument=unknown or _has_unknown_marker(str(payload.get("detail") or "")),
         )
     if rc != 0:
         # CLI ответил валидным `ok: true`, но ненулевым кодом — доверяем коду:
         # молча считать такой исход успехом значило бы показать «ключ принят» там,
         # где он не принят.
-        raise LicenseCliError(failure, detail=_clip(stderr) or f"код возврата {rc}")
+        raise LicenseCliError(failure, detail=_clip(stderr) or f"код возврата {rc}",
+                              unknown_argument=unknown)
     return payload
 
 
@@ -537,7 +544,11 @@ def is_unknown_command(rc: int, stderr: str) -> bool:
     """CLI отверг подкоманду/флаг (argparse, rc=2) — значит, MCP старше хаба."""
     if rc != 2:
         return False
-    text = (stderr or "").lower()
+    return _has_unknown_marker(stderr)
+
+
+def _has_unknown_marker(text: str) -> bool:
+    text = (text or "").lower()
     return any(marker in text for marker in _ARGPARSE_UNKNOWN_MARKERS)
 
 
@@ -565,7 +576,7 @@ def license_refresh(settings, *, run: Optional[Callable] = None,
                             timeout=_CLI_REFRESH_TIMEOUT_S,
                             failure="CLI BPMkit не выполнил повторную активацию")
     except LicenseCliError as exc:
-        if any(m in (exc.detail or "").lower() for m in _ARGPARSE_UNKNOWN_MARKERS):
+        if exc.unknown_argument:
             raise LicenseCliError(
                 "Эта версия BPMkit не умеет повторять активацию по запросу — обновите "
                 "BPMkit. Фоновые попытки активации продолжаются раз в час.",
@@ -670,7 +681,7 @@ def _store_from_path(settings, path: Path, *, run: Optional[Callable] = None) ->
                          timeout=_CLI_WRITE_TIMEOUT_S,
                          failure="CLI BPMkit не принял лицензионный ключ")
     except LicenseCliError as exc:
-        if not any(m in (exc.detail or "").lower() for m in _ARGPARSE_UNKNOWN_MARKERS):
+        if not exc.unknown_argument:
             raise
     return _run_json(settings, argv_tail, run=run, timeout=_CLI_WRITE_TIMEOUT_S,
                      failure="CLI BPMkit не принял лицензионный ключ")

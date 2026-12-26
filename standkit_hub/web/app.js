@@ -4232,6 +4232,7 @@
     const deadline = startedAt + INSTALL_WAIT_MS;
     let oldHubGone = false;
     let unauthorizedSince = 0;
+    let outcome = { state: "unknown", reason: "" };
     while (Date.now() < deadline) {
       await sleep(INSTALL_POLL_MS);
       if (!oldHubGone) {
@@ -4283,16 +4284,46 @@
       }
       if (probe === "unauthorized") {
         if (!unauthorizedSince) unauthorizedSince = Date.now();
-        if (Date.now() - unauthorizedSince > INSTALL_SESSION_WAIT_MS) {
-          showInstallOverlay(
-            "Обновление установлено — диспетчер открылся в новой вкладке.",
-            "Эту вкладку можно закрыть.",
-            true, "", null,
-            "Если новой вкладки нет — откройте дашборд ярлыком «BPMkit — диспетчер стендов»."
-          );
-          return;
-        }
+        // Перезапуск диспетчера — ещё не успех: судим по исходу установки.
+        outcome = await readHubUpdateOutcome(launch);
+        if (outcome.state === "failed") break;
+        if (Date.now() - unauthorizedSince > INSTALL_SESSION_WAIT_MS &&
+            outcome.state !== "pending") break;
       }
+    }
+    if (outcome.state === "failed") {
+      // установки не было — после перезагрузки не подводить ей итог как удачной.
+      try {
+        sessionStorage.removeItem(INSTALL_PENDING_KEY);
+      } catch (e) {
+        // хранилище запрещено — записи там и нет
+      }
+      const failedDetails = `Причина: ${outcome.reason || "неизвестна"}. ${logHint}`.trim();
+      showInstallOverlay(
+        "Обновление не установлено.",
+        "Закройте Claude Desktop, откройте диспетчер ярлыком и повторите «Установить».",
+        true, "Проверить",
+        () => recheckHubAndReload("Обновление не установлено.", failedDetails),
+        failedDetails
+      );
+      return;
+    }
+    if (unauthorizedSince) {
+      if (outcome.state === "ok") {
+        showInstallOverlay(
+          "Обновление установлено — диспетчер открылся в новой вкладке.",
+          "Эту вкладку можно закрыть.",
+          true, "", null,
+          "Если новой вкладки нет — откройте дашборд ярлыком «BPMkit — диспетчер стендов»."
+        );
+        return;
+      }
+      const title = "Диспетчер перезапущен, но установилось ли обновление, неизвестно.";
+      const details = ("Откройте диспетчер ярлыком «BPMkit — диспетчер стендов» и проверьте " +
+        `версию в «О программе». ${logHint}`).trim();
+      showInstallOverlay(title, "Нажмите «Проверить».", true, "Проверить",
+        () => recheckHubAndReload(title, details), details);
+      return;
     }
     showInstallOverlay(
       "Не дождались перезапуска диспетчера после установки.",
@@ -4313,6 +4344,7 @@
   const HUB_SELF_UPDATE_WAIT_MS = 120000; // 2 минуты: копирование exe + запуск
   const HUB_SELF_UPDATE_POLL_MS = 1500;
   const HUB_FETCH_TIMEOUT_MS = 5000; // предел одного опроса диспетчера
+  const HUB_APPLY_WAIT_MS = 60000; // предел ответа apply-hub: сервер до ответа проверяет подпись exe
 
   const HUB_UPDATE_PENDING_KEY = "standkit-hub-update-pending";
   const HUB_SHORTCUT_HINT = "ярлыком «BPMkit — диспетчер стендов»";
@@ -4495,8 +4527,18 @@
     setButtonBusy(btn, COMPANION_ACTION_BUSY.apply_hub);
     updateCompanionActions(null);
     let launched = null;
+    let waitTimer = null;
     try {
-      const data = await apiSend("POST", COMPANION_ACTION_PATHS.apply_hub, {});
+      // Обрыв ожидания не отменяет запуск помощника на сервере, поэтому исход —
+      // «не подтвердил» с «Проверить», а не отказ.
+      const data = await Promise.race([
+        apiSend("POST", COMPANION_ACTION_PATHS.apply_hub, {}),
+        new Promise((resolve, reject) => {
+          waitTimer = setTimeout(
+            () => reject(new Error(`Нет ответа за ${HUB_APPLY_WAIT_MS / 1000} с`)),
+            HUB_APPLY_WAIT_MS);
+        }),
+      ]);
       launched = (data && data.result) || {};
       if (launched.reason === "staging_in_progress") {
         toast("Скачивание уже идёт — дождитесь завершения и нажмите ещё раз");
@@ -4522,8 +4564,10 @@
         return;
       }
     } finally {
+      clearTimeout(waitTimer);
       companionBusy = false;
       clearButtonBusy(btn);
+      updateCompanionActions(lastCompanionStatus); // разблокировать остальные действия окна
     }
     if (launched && launched.launched) {
       closeUpdatesDialog();
@@ -5277,7 +5321,8 @@
     // чистая функция `mcpUpdateView`, её же проверяет тест в node.
     const view = mcpUpdateView(status);
     if (installerRequired) {
-      setChip("upd-mcp-chip", "new", `нужен установщик ${latest}`, "");
+      // чип как у соседних строк; про установщик говорят кнопка и серая подпись.
+      setChip("upd-mcp-chip", "new", `доступна ${latest}`, "Обновление — установщиком BPMkit");
     } else if (staged) {
       setChip("upd-mcp-chip", "new", `доступна ${staged}`, "");
     } else if (view.stageState === "error") {
@@ -5305,6 +5350,8 @@
     if (sub) sub.hidden = !hasNew;
     const restartHint = byId("upd-mcp-restart-hint");
     if (restartHint) restartHint.hidden = !hasNew || installerRequired;
+    const installerHint = byId("upd-mcp-installer-hint");
+    if (installerHint) installerHint.hidden = !installerRequired || !!pendingInstaller(status);
 
     const install = byId("upd-install-btn");
     // Пока кнопка занята, её подпись держит setButtonBusy — перерисовка статуса
@@ -5379,7 +5426,7 @@
     const hasNew = isNewerVersion(latest, current);
     // версия с установщиком никогда не станет `staged` (канал её не готовит —
     // см. `renderMcpRow`), но нотсы про НЕЁ пользователю нужны ровно тогда, когда он
-    // читает «нужен установщик»: это ответ на «ради чего идти за установщиком».
+    // видит «ставится установщиком»: это ответ на «ради чего идти за установщиком».
     const installerRequired = hasNew && !!rel.requires_installer;
     const targetVersion = installerRequired ? latest : (staged || current);
     const notesVersion = rel.release_notes_version || "";

@@ -731,6 +731,7 @@ def test_refused_manual_install_shows_elevation_warning_via_node(tmp_path):
         "let companionBusy = false, lastCompanionStatus = null, kind = '';",
         "let lastElevationData = {elevated: false, can_restart: true, install_needs_admin: false};",
         "const COMPANION_ACTION_PATHS = {}, COMPANION_ACTION_BUSY = {}, COMPANION_ACTION_REASONS = {};",
+        "const HUB_APPLY_WAIT_MS = 1000;",
         "const pendingInstaller = () => ({version: '1.5.130'}), pendingHubInstaller = () => null;",
         "const confirmPausedInstall = async () => true, styledConfirm = async () => true;",
         "const INSTALL_CLOSE_APPS_NOTE = '', INSTALL_CLOSE_APPS_DETAILS = '';",
@@ -764,9 +765,49 @@ def test_refused_manual_install_shows_elevation_warning_via_node(tmp_path):
     assert json.loads(proc.stdout) == [False, True, True, 0, True, True, 1, 'pending']
 
 
+@pytest.mark.skipif(NODE_BIN is None, reason="node недоступен в этой среде")
+def test_apply_hub_silent_server_ends_with_unconfirmed_overlay_via_node(tmp_path):
+    """Сервер принял apply-hub и молчит -- по пределу ожидания спиннер снят,
+    действия окна разблокированы, оверлей «не подтвердил» с «Проверить» без «не удалось»."""
+    import subprocess
+    js = _read_js()
+    limit = re.search(r"const HUB_APPLY_WAIT_MS = (\d+);", js)
+    assert limit and int(limit.group(1)) == 60000
+    script = "\n".join([
+        "async " + _extract_function(js, "applyHubFlow").removeprefix("async "),
+        "const errorEl = {textContent: ''}; const byId = () => errorEl;",
+        "let companionBusy = false, lastCompanionStatus = {};",
+        "const HUB_APPLY_WAIT_MS = 20;",
+        "const COMPANION_ACTION_PATHS = {}, COMPANION_ACTION_BUSY = {};",
+        "const styledConfirm = async () => true, describeApiError = (e) => e.message;",
+        "let spinner = false, locked = null, overlay = null, checked = 0;",
+        "const setButtonBusy = () => { spinner = true; }, clearButtonBusy = () => { spinner = false; };",
+        "const updateCompanionActions = () => { locked = companionBusy; };",
+        "const apiSend = () => new Promise(() => {});",
+        "const showInstallOverlay = (...a) => { overlay = a; }, closeUpdatesDialog = () => {};",
+        "const recheckHubAndReload = () => { checked++; };",
+        "(async () => { await applyHubFlow({}); overlay[4]();",
+        "  console.log(JSON.stringify({spinner, locked, checked, label: overlay[3],",
+        "    text: [overlay[0], overlay[1], overlay[5]].join(' ')})); })();"])
+    path = tmp_path / "apply_hub_silent.js"
+    path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([NODE_BIN, str(path)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    r = json.loads(proc.stdout)
+    assert (r["spinner"], r["locked"], r["checked"], r["label"]) == (False, False, 1, "Проверить")
+    assert "Диспетчер не подтвердил обновление" in r["text"]
+    assert "не удалось" not in r["text"].lower()
+
+
 def test_install_needs_admin_follows_install_dir_write_access(tmp_path, monkeypatch):
-    """Права нужны, только если каталог установки не пишется без повышения."""
+    """Права нужны, если каталог установки не пишется без повышения либо установка
+    «для всех» -- тогда даже при каталоге, открытом на запись."""
     from standkit_hub import server
+    monkeypatch.setattr(server._installed_exe, "is_machine_install_only", lambda: True)
+    monkeypatch.setattr(server._installed_exe, "install_dirs", lambda: [str(tmp_path)])
+    assert server._install_needs_admin() is True
+    monkeypatch.setattr(server._installed_exe, "is_machine_install_only", lambda: False)
     monkeypatch.setattr(server._installed_exe, "install_dirs", lambda: [str(tmp_path)])
     assert server._install_needs_admin() is False
     assert list(tmp_path.iterdir()) == []
@@ -844,3 +885,101 @@ def test_long_reasons_go_to_hint_or_more_via_node(tmp_path):
     assert len(detail) <= 80 and "Повторить" in detail and hint == reason
     assert len(shown) <= NOTE_LIMIT and title == reason
     assert 'id="upd-hub-selfupdate-fail-more"' in _read("index.html")
+
+
+# [до какой миллисекунды, /api/version, исход по билету] — вкладка после запуска установщика.
+INSTALL_CASES = {
+    "ok": [[10 ** 9, "unauthorized", "ok"]],
+    "failed": [[6000, "unauthorized", "pending"], [10 ** 9, "unauthorized", "failed"]],
+    "unknown": [[10 ** 9, "unauthorized", None]],
+    "slow_ok": [[60000, "unauthorized", "pending"], [10 ** 9, "unauthorized", "ok"]],
+}
+
+
+@pytest.mark.skipif(__import__("shutil").which("node") is None,
+                    reason="node недоступен в этой среде")
+def test_wait_for_installer_restart_claims_success_only_on_outcome(tmp_path):
+    """Вкладка без сессии — три исхода установки, успех только подтверждённый."""
+    import shutil
+    import subprocess
+    js = _read_js()
+    functions = "\n".join(_extract_function(js, n) for n in (
+        "readHubUpdateOutcome", "waitForInstallerRestart"))
+    script = f'''
+const cases = {json.dumps(INSTALL_CASES)};
+const INSTALL_WAIT_MS = 600000, INSTALL_POLL_MS = 2000, INSTALL_EXIT_GRACE_MS = 15000;
+const INSTALL_SESSION_WAIT_MS = 30000, HUB_FETCH_TIMEOUT_MS = 5000, INSTALL_PENDING_KEY = "k";
+const INSTALL_CLOSE_APPS_NOTE = "", INSTALL_CLOSE_APPS_DETAILS = "";
+let now = 0, current = null, overlay = null, removed = 0;
+Date.now = () => now;
+const sleep = async (ms) => {{ now += ms; }};
+const sessionStorage = {{ removeItem() {{ removed++; }} }};
+const phase = () => current.find((p) => now < p[0]);
+const apiGet = async () => {{ const e = new Error("401"); e.status = 401; throw e; }};
+const isNetworkError = () => false;
+const probeHubByCookie = async () => phase()[1];
+const showInstallOverlay = (text, hint, closable, label, handler, details) => {{
+  overlay = {{ text, details: details || "" }}; }};
+const fetch = async () => {{ const state = phase()[2];
+  return {{ ok: !!state, json: async () => ({{ state, reason: state === "failed" ? "версия прежняя" : "" }}) }}; }};
+{functions}
+(async () => {{
+  const out = {{}};
+  for (const [name, c] of Object.entries(cases)) {{
+    now = 0; current = c; overlay = null; removed = 0;
+    await waitForInstallerRestart({{ log: "installer_setup.log", outcome_ticket: "T" }});
+    out[name] = {{ ...overlay, now, removed }};
+  }}
+  console.log(JSON.stringify(out));
+}})();
+'''
+    path = tmp_path / "installer_wait.js"
+    path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([shutil.which("node"), str(path)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    r = json.loads(proc.stdout)
+
+    assert r["ok"]["text"].startswith("Обновление установлено")
+    assert r["slow_ok"]["text"].startswith("Обновление установлено") and r["slow_ok"]["now"] >= 60000
+    assert r["failed"]["text"] == "Обновление не установлено." and r["failed"]["removed"] == 1
+    assert "версия прежняя" in r["failed"]["details"]
+    assert "installer_setup.log" in r["failed"]["details"]
+    assert "неизвестно" in r["unknown"]["text"]
+    assert "Обновление установлено" not in r["unknown"]["text"]
+
+
+def test_installer_outcome_by_ticket_follows_disk_version(tmp_path, monkeypatch):
+    """Исход установщика — по версии поставки на диске и журналу установки."""
+    from standkit_companion import releases
+
+    alive = [True]
+    monkeypatch.setattr(releases, "is_alive", lambda pid: alive[0])
+    log = tmp_path / "installer_setup.log"
+    on_disk = ["1.0.0"]
+    monkeypatch.setattr(releases, "manifest_version", lambda binary: on_disk[0])
+    state = CompanionState(tmp_path / "companion-state.json")
+    ticket, state.releases["installer_ticket"] = releases.issue_outcome_ticket(
+        version="1.1.0", standkit_version=None, for_hub=False, pid=7,
+        launched_at=releases.utc_now_iso(), log=str(log), binary="x")
+    state.save()
+    state = CompanionState.load(tmp_path / "companion-state.json")
+
+    def ask():
+        return releases.installer_outcome_by_ticket(state, ticket)["state"]
+
+    assert ask() == "pending"
+    alive[0] = False
+    assert ask() == "failed"
+    on_disk[0] = "1.1.0"
+    assert ask() == "ok"
+    log.write_text("2026 BPMKIT_PARTIAL: copy\n", encoding="utf-8")
+    assert ask() == "failed"
+    log.unlink()
+    on_disk[0] = None
+    assert ask() == "unknown"
+    # «Ради диспетчера»: версия MCP не меняется, без версии диспетчера сверить не с чем.
+    on_disk[0] = "1.1.0"
+    state.releases["installer_ticket"]["for_hub"] = True
+    assert ask() == "unknown"
+    assert releases.installer_outcome_by_ticket(state, "чужой") is None

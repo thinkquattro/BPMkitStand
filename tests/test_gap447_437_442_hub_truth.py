@@ -541,7 +541,7 @@ def test_gap528b_status_column_is_a_dedicated_grid_cell():
     assert ".upd-status {" in css
     # 4 колонки фиксированной ширины — статус и действия не "плавают"; с 02.10.2026
     # действия ЛЕВЕЕ статуса (order 3/4), окно 600px.
-    assert "grid-template-columns: 34px minmax(0, 1fr) 128px 104px" in css
+    assert "grid-template-columns: 34px minmax(0, 1fr) 128px 120px" in css
     assert "order: 3;" in css and "order: 4;" in css
 
 

@@ -880,12 +880,16 @@ def test_store_saves_without_network_and_activates_in_background(cli_path, tmp_p
 
 def test_store_falls_back_for_mcp_without_no_activate(cli_path, tmp_path, monkeypatch):
     """MCP старше флага отвечает отказом argparse -- один повтор прежним вызовом
-    (активация синхронно, как раньше); фоновая активация не запускается."""
+    (активация синхронно, как раньше); фоновая активация не запускается.
+    Строка отказа стоит после usage длиннее обрезки показа (300 знаков)."""
     monkeypatch.setattr(license_api, "bpmkit_config_dir", lambda: tmp_path / "cfg")
     started = []
     monkeypatch.setattr(license_api, "start_background_activation",
                         lambda *a, **k: started.append(1))
-    runs = _Runs((2, "", "main.py: error: unrecognized arguments: --no-activate"),
+    usage = "usage: BPMkit.exe [-h]\n" + "                  [--option VALUE]\n" * 20
+    stderr = usage + "BPMkit.exe: error: unrecognized arguments: --no-activate"
+    assert stderr.index("unrecognized") > license_api._DETAIL_LIMIT
+    runs = _Runs((2, "", stderr),
                  (0, json.dumps({"ok": True, "online_activation": {"ok": True}}), ""))
 
     result = license_api.license_store_token(_settings(cli_path), FAKE_KEY, run=runs)

@@ -176,7 +176,7 @@ def test_notifications_and_reasons_use_segment_compare_via_node(tmp_path):
     assert r["installer_older"]["events"] == []
     assert r["newer_known"]["events"] == ["found:1.2.1"]
     assert r["installer_newer"]["events"] == ["ready:1.10.0"]
-    # «нужен установщик» — только когда известная версия действительно новее
+    # «ставится установщиком» — только когда известная версия действительно новее
     assert r["requires_installer_older_latest"]["reason"] == "generic"
     assert "установщиком" in r["requires_installer_newer_latest"]["reason"]
     assert r["cmp"] == [1, 0, -1, False]

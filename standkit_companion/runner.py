@@ -1523,8 +1523,10 @@ class CompanionRunner:
             return {"mode": None, "frozen": hub_channel.is_frozen_hub(), "staged": None}
 
     def self_update_outcome_by_ticket(self, ticket: Optional[str]) -> Optional[dict]:
-        """Исход самообновления по билету вкладки (см. `hub_channel.outcome_by_ticket`)."""
-        return hub_channel.outcome_by_ticket(self._state, ticket)
+        """Исход самообновления диспетчера или запуска установщика по билету вкладки
+        (`hub_channel.outcome_by_ticket`, `releases.installer_outcome_by_ticket`)."""
+        return (hub_channel.outcome_by_ticket(self._state, ticket)
+                or releases.installer_outcome_by_ticket(self._state, ticket))
 
     def _skills_status(self) -> dict:
         try:

@@ -53,7 +53,7 @@ RELEASE_HISTORY_KEEP = 3
 SHARED_KEYS = {
     "releases": ("auto", "bad_versions", "last_auto_event", "auto_failures",
                  "last_auto_decision", "current", "restart_required", "staged",
-                 "history", "installer_staged", "installer_launched", "auto_repair"),
+                 "history", "installer_staged", "installer_launched", "installer_ticket", "auto_repair"),
 }
 
 _MISSING = object()

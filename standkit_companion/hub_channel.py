@@ -34,12 +34,9 @@ pip-режиме отказывают `self_update_unsupported` ДО любог�
 """
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 import os
 import re
-import secrets
 import sys
 import time
 from pathlib import Path
@@ -54,6 +51,7 @@ from .backend import CONTENT_PREFIX
 from .errors import ChannelError
 from .releases import (
     LATEST,
+    OUTCOME_TICKET_TTL_S,
     PART_SUFFIX,
     _PE_MAGIC,
     _SHA256_RE,
@@ -68,6 +66,8 @@ from .releases import (
     companion_workdir,
     compare_versions,
     is_numeric_version,
+    issue_outcome_ticket,
+    ticket_matches,
 )
 from .state import utc_now_iso
 
@@ -538,9 +538,6 @@ def _read_outcome(result_path: str) -> Optional[dict]:
         return None
 
 
-#: Сколько живёт билет исхода: ожидание вкладки — 2 минуты, остальное — запас на
-#: медленный старт и сон машины.
-OUTCOME_TICKET_TTL_S = 15 * 60
 #: Предел длины причины в ответе без сессии (текст пишет помощник, не человек).
 _OUTCOME_REASON_LIMIT = 200
 
@@ -558,16 +555,7 @@ def outcome_by_ticket(state, ticket: Optional[str]) -> Optional[dict]:
     `ok` — только если помощник доложил успех И отвечает версия не старше целевой:
     иначе (ответил другой, прежний диспетчер) исход остаётся `pending`."""
     record = state.hub.get("self_update_ticket")
-    if not ticket or not isinstance(record, dict):
-        return None
-    digest = hashlib.sha256(str(ticket).encode("utf-8")).hexdigest()
-    if not hmac.compare_digest(digest, str(record.get("sha256") or "")):
-        return None
-    try:
-        age = time.time() - float(record.get("issued_at"))
-    except (TypeError, ValueError):
-        return None
-    if not 0 <= age <= OUTCOME_TICKET_TTL_S:
+    if not ticket_matches(record, ticket):
         return None
     outcome = _read_outcome(str(record.get("result") or ""))
     if outcome is None:
@@ -762,13 +750,8 @@ def apply_self_update(state, ctx) -> dict:
     launched_at = utc_now_iso()
     # Отдельно от `self_update_launched`: ту запись новый диспетчер снимает сразу
     # после успешного обновления, а вкладка спросит исход уже у него.
-    ticket = secrets.token_urlsafe(32)
-    hub["self_update_ticket"] = {
-        "sha256": hashlib.sha256(ticket.encode("utf-8")).hexdigest(),
-        "issued_at": time.time(),
-        "version": record.get("version"),
-        "result": str(result_path),
-    }
+    ticket, hub["self_update_ticket"] = issue_outcome_ticket(
+        version=record.get("version"), result=str(result_path))
     hub["self_update_launched"] = {
         "version": record.get("version"),
         "path": str(src),

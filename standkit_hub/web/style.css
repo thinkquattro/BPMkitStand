@@ -2532,7 +2532,7 @@ button.help-menu-item {
   display: grid;
   /* Правка владельца 02.10.2026: кнопки ЛЕВЕЕ статуса — порядок колонок
      иконка | текст | действия | статус задан `order` (разметку строк не трогаем). */
-  grid-template-columns: 34px minmax(0, 1fr) 128px 104px;
+  grid-template-columns: 34px minmax(0, 1fr) 128px 120px;
   gap: 12px;
   align-items: center;
   padding: 10px 0;
@@ -2694,12 +2694,16 @@ button.help-menu-item {
   display: inline-flex;
   align-items: center;
   font-size: 11.5px;
-  line-height: 1.6;
-  padding: 1px 8px;
+  line-height: 1.35;
+  padding: 2px 8px;
   border-radius: 10px;
   background: var(--bpmkit-row-hover);
   color: var(--bpmkit-muted);
-  white-space: nowrap;
+  /* чипы короткие и стоят в одну строку; непредвиденно длинный переносится внутри
+     своей колонки, а не вылезает за край окна. */
+  max-width: 100%;
+  box-sizing: border-box;
+  text-align: center;
 }
 
 .upd-chip[hidden] {
@@ -2800,8 +2804,33 @@ button.help-menu-item {
   /* кнопки строки одной высоты и ширины — при переносе во вторую
      строку колонки они стоят ровно друг под другом, а не «лесенкой». */
   min-width: 96px;
+  max-width: 100%;
   min-height: 28px;
-  white-space: nowrap;
+  white-space: normal;
+}
+
+/* Узкое окно: кнопки и чип — под текстом строки, иначе тексту не остаётся места. */
+@media (max-width: 560px) {
+  .upd-row {
+    grid-template-columns: 34px minmax(0, 1fr) 120px;
+  }
+
+  .upd-row .upd-main {
+    grid-column: 2 / 4;
+  }
+
+  .upd-row .upd-action {
+    grid-column: 2;
+    justify-content: flex-start;
+  }
+
+  .upd-row .upd-status {
+    grid-column: 3;
+  }
+
+  .upd-elevation {
+    flex-wrap: wrap;
+  }
 }
 
 /* Подписанные кнопки с иконкой: «Копировать pip», «Папка». */
