@@ -956,3 +956,95 @@ class TestServerStandForm:
             assert f'name="{field}"' in html
             assert field in names and field in _REGISTER_ALLOWED_FIELDS
         assert "server_token" not in names
+
+
+# --- «Изменить»: форма дожидается проверки секрета пароля БД ---
+
+_PW_FLAG_HARNESS = r"""
+const els = {};
+function el() { return {value: "", checked: false, hidden: false, textContent: "", type: "", dataset: {},
+  readOnly: false, disabled: false}; }
+const pwBox = el(), fields = {db_password_from_config: pwBox};
+const form = {reset() { Object.values(fields).forEach((f) => { f.value = ""; f.checked = false; }); },
+  elements: {namedItem: (n) => fields[n] || (fields[n] = el())}};
+const document = {getElementById: (id) => id === "register-form" ? form : (els[id] || (els[id] = el())),
+  querySelectorAll: () => []};
+const setEngineField = () => {}, updateRegisterConditionalFields = () => {}, showRegisterFormError = () => {};
+const syncDbPortDefault = () => {}, showActionStatus = () => {}, describeApiError = String;
+let replies = [], calls = 0;
+const apiGet = async () => { calls++; const s = replies.length > 1 ? replies.shift() : replies[0];
+  return {config: {}, db_secret_state: s, has_db_secret: s === "present"}; };
+const sleep = () => new Promise((r) => setTimeout(r, 40));
+const probe = () => applyProbeToForm(form, {db: {password_in_config: true}});
+"""
+
+
+def _run_pw_flag_js(tmp_path, scenario: str):
+    import shutil
+    import subprocess
+
+    import pytest
+
+    from tests.test_gap604_updates_badge import _extract_function
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node недоступен в этой среде")
+    js = _app_js()
+    consts = "\n".join(re.findall(r"^  const (?:registerState|DB_SECRET_RECHECK_\w+) = .*$", js, re.M))
+    consts = re.sub(r"(DB_SECRET_RECHECK_MS) = \d+", r"\1 = 1", consts)
+    names = ("setRegisterMode", "resetRegisterAuxUi", "setFormValue", "openEditModal",
+             "dbSecretState", "applyDbSecretState", "recheckDbSecret", "closeRegisterModal",
+             "applyProbeToForm")
+    script = "\n".join([_PW_FLAG_HARNESS, consts, *(_extract_function(js, n) for n in names),
+                        "(async () => {", scenario, "})();"])
+    path = tmp_path / "pw_flag.js"
+    path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([node, str(path)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)
+
+
+def test_edit_form_sets_password_flag_after_secret_check(tmp_path):
+    """«checking» перечитывается, флажок ставится по правилу регистрации."""
+    r = _run_pw_flag_js(tmp_path, """
+  const run = async (states, opts = {}) => {
+    replies = states.slice(); await openEditModal("a");
+    if (!opts.late) probe();
+    if (opts.click !== undefined) { pwBox.checked = opts.click; registerState.dbPwTouched = true; }
+    await sleep();
+    if (opts.late) probe();
+    return pwBox.checked;
+  };
+  console.log(JSON.stringify({
+    absent: await run(["checking", "checking", "absent"]),
+    absentProbeLate: await run(["checking", "absent"], {late: true}),
+    present: await run(["checking", "present"]),
+    unknown: await run(["checking", "unknown"]),
+    atOnce: await run(["absent"]),
+    clickedOff: await run(["checking", "absent"], {click: false}),
+    clickedOn: await run(["checking", "present"], {click: true}),
+  }));""")
+    assert r == {"absent": True, "absentProbeLate": True, "present": False, "unknown": False,
+                 "atOnce": True, "clickedOff": False, "clickedOn": True}
+
+
+def test_secret_recheck_stops_and_is_bounded(tmp_path):
+    """опрос кончается с закрытием формы, открытием другой и по пределу."""
+    r = _run_pw_flag_js(tmp_path, """
+  replies = ["checking"]; await openEditModal("a"); closeRegisterModal();
+  let before = calls; await sleep();
+  const afterClose = calls - before;
+  await openEditModal("a");
+  replies = ["present"]; await openEditModal("b"); probe();
+  replies = ["absent"]; before = calls; await sleep();
+  const stale = [calls - before, pwBox.checked];
+  replies = ["checking"]; before = calls; await openEditModal("c");
+  await new Promise((r) => setTimeout(r, 1500));
+  console.log(JSON.stringify({afterClose, stale, bounded: calls - before - 1,
+    limit: DB_SECRET_RECHECK_LIMIT}));""")
+    assert r["afterClose"] == 0 and r["stale"] == [0, False]
+    assert r["bounded"] == r["limit"]
+
+    assert 'addEventListener("change", () => { registerState.dbPwTouched = true; })' in _app_js()
