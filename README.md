@@ -11,7 +11,7 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/OS-Windows%20%7C%20Linux-lightgrey.svg)]()
 
-[Сайт](https://bpmkit.pro) · [Telegram](https://t.me/quattrolife) · [Companion-версия](https://bpmkit.pro)
+[Сайт](https://bpmkit.pro) · [info@bpmkit.pro](mailto:info@bpmkit.pro) · [Companion-версия](https://bpmkit.pro)
 
 </div>
 
