@@ -227,3 +227,76 @@ class TestWindowShowsStaging:
         # прогресс опрашивается таймером, а не удерживает companionBusy
         block = js.split("function renderStagingProgress(status)")[1].split("/** Итог")[0]
         assert "companionBusy = true" not in block and "STAGING_POLL_MS" in block
+
+
+class TestManualDownloadInBackground:
+    @pytest.mark.parametrize("action", ["stage_update", "stage_installer"])
+    def test_manual_download_answers_at_once_and_reports_outcome(
+            self, tmp_path, monkeypatch, action):
+        """«Скачать», «Докачать», «Скачать установщик» не ждут файла внутри запроса."""
+        log: list = []
+        gate = _Gate(log)
+        patch_cycles(monkeypatch, log)
+        monkeypatch.setattr(releases_module, action.replace("_update", ""), gate)
+        r = make_runner(tmp_path, settings_all_on())
+        r._state.releases["known_latest"] = "0.310.0"
+
+        reply = r.run_action(action, background=True)
+        assert reply["reason"] == "staging_started" and reply["staging"]["version"] == "0.310.0"
+        assert gate.started.wait(5.0) and r.status()["staging"]["running"] is True
+        assert r.run_action(action, background=True)["reason"] == "staging_in_progress"
+        gate.release.set()
+        done = r.wait_background_stage(10.0)
+        assert done["running"] is False and done["error"] is None and gate.calls == 1
+
+        gate.error = ChannelError("Сети нет", kind="offline")
+        r.run_action(action, background=True)
+        assert r.wait_background_stage(10.0)["error"]["kind"] == "offline"
+
+
+@pytest.mark.skipif(__import__("shutil").which("node") is None,
+                    reason="node недоступен в этой среде")
+def test_offline_note_rechecks_and_clears_itself(tmp_path):
+    """Нет связи -> повтор каждые 20 с; связь вернулась -> надпись снята, итог показан."""
+    import json
+    import shutil
+    import subprocess
+
+    from tests.test_gap604_updates_badge import _extract_function
+
+    js = APP_JS.read_text(encoding="utf-8")
+    names = ("isOfflineError", "scheduleOfflineRecheck", "stopOfflineRecheck", "offlineRecheck",
+             "checkUpdateOutcomeText")
+    script = "\n".join([
+        "const OFFLINE_RECHECK_MS = 20000; let offlineRecheckTimer = null, offlineNoteShown = false;",
+        "let open = true, companionBusy = false, stagingSeenRunning = false, replies = [], timers = [];",
+        "const setTimeout = (f, ms) => { timers.push([f, ms]); return timers.length; };",
+        "const clearTimeout = () => { timers = []; };",
+        "const els = {}; const byId = (id) => els[id] || (els[id] = {textContent: ''});",
+        "const updatesDialogIsOpen = () => open, licenseChannelOk = () => true, isNetworkError = () => false;",
+        "const setNote = (n, t) => { n.textContent = t; }, describeApiError = (e) => e.message;",
+        "const COMPANION_ACTION_PATHS = {check_update: '/check'}; const rendered = [];",
+        "const renderCompanionStatus = (s) => rendered.push(s), refreshPatternsStats = () => {};",
+        "const apiSend = async () => { const r = replies.shift(); if (r instanceof Error) throw r; return r; };",
+        "const offline = () => Object.assign(new Error('Бэкенд недоступен'), {data: {kind: 'offline'}});",
+        *(_extract_function(js, n) for n in names),
+        "const fire = async () => { const [f, ms] = timers.shift(); await f(); return ms; };",
+        "(async () => { const out = {};",
+        "  byId('updates-error').textContent = 'Бэкенд недоступен'; scheduleOfflineRecheck(); scheduleOfflineRecheck();",
+        "  out.one = timers.length; replies = [offline(), {result: {available: false}, status: {s: 1}}];",
+        "  out.ms = await fire(); out.still = [byId('updates-error').textContent, timers.length];",
+        "  await fire(); out.back = [byId('updates-error').textContent, byId('updates-check-status').textContent,",
+        "    timers.length, rendered.length];",
+        "  byId('updates-error').textContent = 'Бэкенд недоступен'; scheduleOfflineRecheck(); open = false;",
+        "  await fire(); out.closed = [byId('updates-error').textContent, timers.length];",
+        "  console.log(JSON.stringify(out)); })();"])
+    path = tmp_path / "offline.js"
+    path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([shutil.which("node"), str(path)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert out["one"] == 1 and out["ms"] <= 30000
+    assert out["still"] == ["Бэкенд недоступен", 1]
+    assert out["back"] == ["", "Установлена актуальная версия", 0, 1]
+    assert out["closed"] == ["", 0]

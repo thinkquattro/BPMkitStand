@@ -20,7 +20,7 @@ _GUARD = threading.Lock()
 
 
 def snapshot(key) -> Optional[dict]:
-    """Копия записи (`running`, `kind`, `version`, `started_at`, `finished_at`, `error`)
+    """Копия записи (`running`, `kind`, `version`, `started_at`, `finished_at`, `error`, `reason`)
     или `None`, если скачиваний не было с запуска процесса."""
     with _GUARD:
         entry = _ENTRIES.get(str(key))
@@ -59,7 +59,7 @@ def tracking(key, kind: str, version: str, clock: Callable[[], float] = time.tim
             return
         if result.get("error"):
             entry["error"] = result["error"]
-        elif result.get("reason") in ("up_to_date", "installer_already_staged"):
+        elif result.get("reason") in ("up_to_date", "installer_already_staged", "already_staged"):
             outcome["discard"] = True  # ничего не качали — «скачана» было бы неправдой
 
     try:

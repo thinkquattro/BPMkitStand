@@ -862,6 +862,9 @@ def stage(client, state, ctx, version: str = "latest", *,
         # Ключ берётся ТОЛЬКО из поставки. Скачанный по тому же каналу, что и бинарь, он не
         # проверял бы ничего: кто подменил файл, подменит и ключ рядом с ним.
         pubkey_raw = signature.decode_pubkey(getattr(ctx, "artifact_pubkey", ""))
+        # --- 3б. Та же версия уже скачана и проверена (плановая проверка совпала с ручной).
+        if _reusable(rel.get("staged"), expected_sha, meta_version):
+            return _already_staged(state, rel["staged"], "partial", note, "Файл обновления")
 
     staging = _staging_dir(ctx)
     try:
@@ -994,6 +997,31 @@ def stage(client, state, ctx, version: str = "latest", *,
     out["resumed"] = resumed
     out["reason"] = "staged"
     out["note"] = note
+    return out
+
+
+def _reusable(record, sha256: str, version: str) -> bool:
+    """Подготовленный файл -- тот же, что просят: та же версия, файл на месте, сумма сходится."""
+    if not isinstance(record, dict) or not record.get("sidecar"):
+        return False
+    if _norm_hex(record.get("sha256")) != sha256 or (
+            version and not _same_version_text(record.get("version"), version)):
+        return False
+    try:
+        return fsutil.sha256_file(Path(str(record.get("path") or ""))) == sha256
+    except OSError:
+        return False
+
+
+def _already_staged(state, record: dict, slot: str, note: str, what: str) -> dict:
+    """Ответ «уже скачано и проверено» без повторного скачивания. Подпись ещё раз проверит
+    установка (`apply_staged`, `apply_installer`)."""
+    state.releases[slot] = None
+    state.mark("releases", "ok", (note + ". " if note else "")
+               + f"{what} {record.get('version') or 'latest'} уже скачан и проверен")
+    state.save()
+    out = {key: value for key, value in record.items() if key != "sidecar"}
+    out.update(resumed=False, reason="already_staged", note=note)
     return out
 
 
@@ -1781,6 +1809,9 @@ def stage_installer(client, state, ctx, version: str = LATEST) -> dict:
                         "current": installed, "filename": filename}
 
     pubkey_raw = signature.decode_pubkey(getattr(ctx, "artifact_pubkey", ""))
+    if _reusable(rel.get("installer_staged"), expected_sha, meta_version):
+        return _already_staged(state, rel["installer_staged"], "installer_partial", note,
+                               "Установщик")
 
     staging = _staging_dir(ctx) / "installer"
     try:

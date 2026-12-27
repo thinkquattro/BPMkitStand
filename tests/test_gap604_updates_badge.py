@@ -317,3 +317,97 @@ class TestGap1045McpRow:
         assert (rel["resume_bytes"], rel["resume_size_bytes"]) == (1024, 4096)
         state.releases["partial"] = None
         assert state.summary()["releases"]["resume_size_bytes"] is None
+
+
+@pytest.mark.skipif(NODE is None, reason="node недоступен в этой среде")
+def test_mcp_row_has_one_state_one_phrase_one_action(tmp_path):
+    """Строка MCP: одно состояние, одна фраза и не больше одного действия."""
+    rel = {"known_latest": "1.5.7", "current_version": "1.4.46", "update_available": True}
+    ready = {"staged": {"version": "1.5.7"}}
+    allowed = {"apply_update": True}
+    cases = {
+        "none": {"state": {"releases": dict(rel, update_available=False)}},
+        "downloading": {"state": {"releases": rel},
+                        "staging": {"running": True, "kind": "release", "version": "1.5.7"}},
+        "staged_binary": {"state": {"releases": dict(rel, staged_version="1.5.7")},
+                          "actions": allowed},
+        "staged_installer": {"state": {"releases": dict(rel, requires_installer=True)},
+                             "installer": ready},
+        "both_ready": {"state": {"releases": dict(rel, staged_version="1.5.7")},
+                       "actions": allowed, "installer": ready},
+        "installer_available": {"state": {"releases": dict(rel, requires_installer=True)}},
+        "installer_running": {"state": {"releases": dict(rel, requires_installer=True)},
+                              "installer": dict(ready, launched={"running": True, "version": "1.5.7"})},
+        "error": {"state": {"releases": dict(rel, status="error", detail="сбой")}},
+        "available": {"state": {"releases": rel}},
+        "partial": {"state": {"releases": dict(rel, resume_bytes=1048576)}},
+        "foreign_download": {"state": {"releases": dict(rel, update_available=False)},
+                             "staging": {"running": True, "kind": "hub", "version": "0.12.51"}},
+    }
+    js = _read_js()
+    script = "\n".join([*(_extract_function(js, n) for n in FUNCS),
+                        f"const CASES = {json.dumps(cases)}; const out = {{}};",
+                        "for (const [k, st] of Object.entries(CASES)) out[k] = mcpUpdateView(st);",
+                        "console.log(JSON.stringify(out));"])
+    path = tmp_path / "states.js"
+    path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([NODE, str(path)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    actions = ("install", "stage", "installInstaller", "stageInstaller")
+    got = {k: (v["state"], [a for a in actions if v[a]], v["detail"]) for k, v in out.items()}
+    assert got == {
+        "none": ("none", [], ""),
+        "downloading": ("downloading", [], "Версия 1.5.7 скачивается."),
+        "staged_binary": ("staged_binary", ["install"],
+                          "Версия 1.5.7 скачана и проверена — нажмите «Установить»."),
+        "staged_installer": ("staged_installer", ["installInstaller"],
+                             "Версия 1.5.7 скачана и проверена — нажмите «Установить»."),
+        "both_ready": ("staged_installer", ["installInstaller"],
+                       "Версия 1.5.7 скачана и проверена — нажмите «Установить»."),
+        "installer_available": ("available", ["stageInstaller"],
+                                "Версия 1.5.7 ставится установщиком — нажмите «Скачать установщик»."),
+        "installer_running": ("installer_running", [],
+                              "Установщик 1.5.7 выполняется — диспетчер перезапустится сам."),
+        "error": ("error", ["stage"], "Версия 1.5.7 не скачана — нажмите «Повторить»."),
+        "available": ("available", ["stage"], "Версия 1.5.7 ещё не скачана — нажмите «Скачать»."),
+        "partial": ("available", ["stage"],
+                    "Версия 1.5.7: скачано 1,0 МБ — нажмите «Докачать»."),
+        "foreign_download": ("none", [], ""),
+    }
+
+
+@pytest.mark.skipif(NODE is None, reason="node недоступен в этой среде")
+def test_footer_has_no_stale_or_contradicting_phrases(tmp_path):
+    """Подвал: нет неудачи уже установленной версии, «кольца» и «автоматически» рядом с
+    версией, которую ставит установщик."""
+    js = _read_js()
+    names = ("releasesBlock", "installerBlock", "parseVersion", "compareVersions",
+             "isNewerVersion", "pendingInstaller", "formatMegabytes", "mcpUpdateView",
+             "describeAutoEvent", "describeAutoDecision", "autoInstallsByButton", "updatesFooterText")
+    script = "\n".join([
+        "const AUTO_REASON_TEXT = {ring: (v) => `кольцо ${v}`}, describeMoment = () => 'вчера';",
+        "let lastCompanionStatus = null;",
+        *(_extract_function(js, n) for n in names),
+        "const st = (rel) => ({settings: {update_mode: 'auto'}, state: {releases: rel}});",
+        "const rel = {known_latest: '1.5.7', current_version: '1.4.46', update_available: true};",
+        "const foot = (r) => { lastCompanionStatus = st(r); return updatesFooterText(true, null); };",
+        "const ring = {reason: 'ring', version: '1.5.7'};",
+        "console.log(JSON.stringify({",
+        "  failedInstalled: describeAutoEvent({kind: 'install_failed', from: '1.4.30', to: '1.4.46'}, '1.4.46', ''),",
+        "  failedOlder: describeAutoEvent({kind: 'install_failed', from: '1.4.30', to: '1.4.40'}, '1.4.46', ''),",
+        "  failedNewer: describeAutoEvent({kind: 'install_failed', from: '1.4.46', to: '1.5.7'}, '1.4.46', ''),",
+        "  ringInstaller: describeAutoDecision(ring, '1.4.46', true), ringPlain: describeAutoDecision(ring, '1.4.46', false),",
+        "  installer: foot({...rel, requires_installer: true}), plain: foot(rel)}));"])
+    path = tmp_path / "footer.js"
+    path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([NODE, str(path)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert out["failedInstalled"] == "" and out["failedOlder"] == ""
+    assert "1.5.7 не удалась" in out["failedNewer"]
+    assert out["ringInstaller"] == "" and out["ringPlain"] == "кольцо 1.5.7"
+    assert out["installer"] == "Версия 1.5.7 требует установщика BPMkit — нажмите «Скачать установщик»"
+    assert out["plain"].startswith("Обновления MCP ставятся автоматически")

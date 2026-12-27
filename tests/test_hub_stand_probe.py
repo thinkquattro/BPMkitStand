@@ -737,3 +737,78 @@ def test_front_never_sends_a_password_field():
     names = re.findall(r"const _REGISTER_FIELD_NAMES = \[(.*?)\];", js, re.S)[0]
     assert "password" not in names.replace("secret_ref_db", "").replace("agent_secret_ref", "")
 
+
+
+# --- «Тест» стенда BPMkit Server ---------------------------------------------------------
+_SERVER_OK = {"ok": True, "kind": "ok", "message": "Подключение работает.", "stand_known": True,
+              "stands": ["prod"], "version_kind": "ok", "server_version": "1.5.160"}
+
+
+@pytest.mark.parametrize("answer,want", [
+    ((0, _SERVER_OK, ""), {"token": "ok", "stand": "ok", "version": "ok"}),
+    ((1, {"ok": False, "kind": "unauthorized", "message": "Неверный токен доступа"}, ""),
+     {"token": "fail"}),
+    ((1, dict(_SERVER_OK, ok=False, kind="stand_unknown", stand_known=False), ""),
+     {"token": "ok", "stand": "fail", "version": "ok"}),
+    ((0, dict(_SERVER_OK, stand_known=None, version_kind="health"), ""),
+     {"token": "ok", "stand": "warn", "version": "warn"}),
+    ((0, dict(_SERVER_OK, version_kind="version_server_older"), ""),
+     {"token": "ok", "stand": "ok", "version": "fail"}),
+    ((-1, None, "BPMkit.exe не ответил за 120 с"), {"token": "warn"}),
+    ((2, None, "error: unrecognized arguments: --stand"), {"token": "ok", "stand": "skip"}),
+])
+def test_server_probe_reports_token_stand_and_version(answer, want):
+    """Неверный токен и незнакомый стенд -- fail; «не проверили» никогда не ok."""
+    from standkit_hub import server_probe
+    calls = []
+
+    def run(argv, token):
+        calls.append((argv, token))
+        rc, data, err = answer
+        if data is None and rc == 2 and "--stand" not in argv:   # старый CLI без --stand
+            rc, data, err = 0, {"ok": True, "kind": "ok"}, ""
+        return rc, json.dumps(data) if data else "", err
+
+    rows = server_probe.checks(["BPMkit.exe"], "https://srv.example", "prod",
+                               token="bpk_d_secret", run=run)
+    assert {r["id"].split(".")[1]: r["status"] for r in rows} == want
+    assert all("bpk_d_secret" not in " ".join(argv) and token == "bpk_d_secret"
+               for argv, token in calls)
+    assert "bpk_d_secret" not in json.dumps(rows)
+
+
+def test_test_button_of_server_stand_passes_token_and_ref(tmp_path, monkeypatch):
+    """Маршрут «Тест»: токен формы главнее хранилища, без BPMkit -- skip, а не успех."""
+    from standkit import health
+    from standkit.models import ProbeState, StandStatus
+    from standkit_hub import license_api, server_probe
+    from standkit_hub.config import DEFAULT_REMOTE_TOKEN_REF
+
+    alive = StandStatus(name="x")
+    alive.http = ProbeState.OK
+    monkeypatch.setattr(health, "check_server_stand", lambda stand: alive)
+    monkeypatch.setattr(license_api, "find_cli", lambda settings: ["BPMkit.exe"])
+    seen = []
+    monkeypatch.setattr(server_probe, "_run", None)
+    real = server_probe.checks
+    monkeypatch.setattr(server_probe, "checks", lambda cli, url, stand, **kw: seen.append(
+        (cli, url, stand, kw)) or real(None, url, stand, **dict(kw, run=None)))
+    base_url, token, *_, httpd = _start_hub(tmp_path)
+    try:
+        form = {"name": "srv", "transport": "server", "server_url": "https://srv.example/dev/mcp",
+                "server_stand": "prod"}
+        for extra in ({"server_token": "bpk_d_secret"}, {}):
+            status, body = _request(base_url, "/api/stands/test-connection", method="POST",
+                                    token=token, origin=base_url,
+                                    body=dict(form, **extra))[:2]
+            assert status == 200, body
+            assert "bpk_d_secret" not in json.dumps(body)
+            assert [c["status"] for c in body["checks"]] == ["ok", "skip"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+    assert [s[:3] for s in seen] == [(["BPMkit.exe"], "https://srv.example", "prod")] * 2
+    ref = DEFAULT_REMOTE_TOKEN_REF.split(":", 1)[0] + ":srv:server"
+    assert [s[3] for s in seen] == [
+        {"token": "bpk_d_secret", "ref": ref},
+        {"token": "", "ref": ref}]

@@ -80,6 +80,7 @@ __all__ = [
     "LicenseCliError",
     "find_cli",
     "license_info",
+    "license_snapshot",
     "license_store_token",
     "license_store_file",
     "license_deactivate",
@@ -373,7 +374,15 @@ def _last_good_path() -> Path:
     return bpmkit_config_dir() / _LAST_GOOD_FILE
 
 
+#: Ключ меняли, а новой сводки ещё нет: последняя удачная относится к прежнему ключу.
+_good_suspect = False
+#: Номер смены ключа: ответ CLI, начатого до неё, в кэш и на диск не попадает.
+_generation = 0
+
+
 def _remember_good(snapshot: dict) -> None:
+    global _good_suspect
+    _good_suspect = False
     keep = {k: v for k, v in snapshot.items() if k not in ("cli", "cli_source")}
     keep["checked_at"] = _now_iso_utc()
     with _cache_lock:
@@ -513,6 +522,7 @@ def license_info(settings, *, run: Optional[Callable] = None,
         failed = _cache_get(fail_key)
         if failed is not None:
             return failed
+        started = _generation
         try:
             payload = _run_json(settings, LICENSE_INFO_TAIL, run=run,
                                 failure="CLI BPMkit не ответил на запрос сведений о лицензии")
@@ -522,14 +532,89 @@ def license_info(settings, *, run: Optional[Callable] = None,
             # кэшируется — починка (правка пути, установка MCP) должна быть видна сразу;
             # «не дождались» помнится на `_FAIL_TTL_SEC`.
             snapshot = _failed_snapshot(exc, cli, source)
-            if exc.transient:
+            if exc.transient and started == _generation:
                 _cache_put(fail_key, snapshot, _FAIL_TTL_SEC)
             return snapshot
 
         snapshot = _companion_snapshot(payload, cli, source)
-        _cache_put(key, snapshot, cache_ttl)
-        _remember_good(snapshot)
+        if started == _generation:
+            _cache_put(key, snapshot, cache_ttl)
+            _remember_good(snapshot)
         return snapshot
+
+
+#: Сколько `GET /api/license` ждёт CLI, прежде чем ответить «проверяется»: быстрый CLI
+#: успевает, холодный `.exe` (десятки секунд) экран не держит.
+SNAPSHOT_WAIT_S = 1.0
+#: Сколько готовый итог фоновой проверки ждёт следующего опроса страницы.
+_CHECK_RESULT_TTL_SEC = 60.0
+
+_checks_lock = threading.Lock()
+_checks: dict = {}
+
+
+class _BackgroundCheck:
+    """Одна проверка лицензии в фоновом потоке; итог отдаётся первому же опросу."""
+
+    def __init__(self, settings, run: Optional[Callable]) -> None:
+        self.snapshot: Optional[dict] = None
+        self.finished_at: Optional[float] = None
+        self._settings, self._run = settings, run
+        self.thread = threading.Thread(target=self._work, name="license-info", daemon=True)
+        self.thread.start()
+
+    def _work(self) -> None:
+        try:
+            self.snapshot = license_info(self._settings, run=self._run)
+        except Exception as exc:  # noqa: BLE001 - поток не вправе умереть молча
+            self.snapshot = dict(_free_snapshot(f"{type(exc).__name__}: {exc}"), check_failed=True)
+        finally:
+            self.finished_at = time.monotonic()
+
+    def outdated(self) -> bool:
+        return (self.finished_at is not None
+                and time.monotonic() - self.finished_at > _CHECK_RESULT_TTL_SEC)
+
+
+def license_snapshot(settings, *, run: Optional[Callable] = None,
+                     wait: float = SNAPSHOT_WAIT_S) -> dict:
+    """Сводка для экрана лицензии БЕЗ ожидания холодного CLI (`GET /api/license`).
+
+    Есть свежий кэш, файл статуса MCP или быстрый CLI — обычный ответ `license_info`.
+    Иначе CLI работает в фоне, а сразу отдаётся последняя удачная сводка с `checking`
+    (`checked_at` — когда она получена); её нет — `status: "checking"`: состояние ещё
+    неизвестно, это не «лицензии нет». Страница опрашивает снова и забирает итог,
+    в том числе отказ. После смены ключа прежняя сводка не показывается: ждём CLI.
+    """
+    cli, source = _resolve_cli(settings)
+    good = _load_good()
+    if not cli or (_good_suspect and good is not None):
+        return license_info(settings, run=run)
+    key = tuple(cli) + LICENSE_INFO_TAIL
+    hot = _cache_get(key) or _cache_get(("fail",) + key)
+    if hot is not None:
+        with _checks_lock:
+            if key in _checks and _checks[key].finished_at is not None:
+                del _checks[key]
+        return hot
+    if read_status_file() is not None:
+        return license_info(settings, run=run)
+    with _checks_lock:
+        check = _checks.get(key)
+        if check is None or check.outdated():
+            check = _checks[key] = _BackgroundCheck(settings, run)
+    check.thread.join(wait)
+    if check.finished_at is not None:
+        with _checks_lock:
+            if _checks.get(key) is check:
+                del _checks[key]
+        return dict(check.snapshot or {})
+    snap = dict(good) if good is not None else {"status": "checking"}
+    snap.update({"ok": True, "edition": EDITION_COMPANION, "checking": True,
+                 "cli": _cli_display(cli), "cli_source": source})
+    if good is not None:
+        snap["stale"] = True
+    return snap
 
 
 def _companion_snapshot(payload: dict, cli: list, source: Optional[str]) -> dict:
@@ -843,8 +928,13 @@ def _unlink_quietly(path: Path) -> None:
 def invalidate_cache() -> None:
     """Сбросить кэш сводки. Зовётся после КАЖДОЙ мутации лицензии. Файл статуса MCP тоже
     удаляется: иначе до конца его срока годности показался бы статус прежнего ключа."""
+    global _good_suspect, _generation
     with _cache_lock:
         _cache.clear()
+        _generation += 1
+    _good_suspect = True
+    with _checks_lock:
+        _checks.clear()
     _unlink_quietly(status_file_path())
 
 

@@ -464,6 +464,7 @@ class CompanionState:
         block[key] = utc_now_iso()
         block["last_status"] = status
         block["last_detail"] = detail or ""
+        block["last_error_kind"] = ""   # класс отказа ставит раннер (`_fail`)
 
     # -- релизы -------------------------------------------------------------------------
     def push_history(self, entry: dict) -> None:
@@ -583,6 +584,8 @@ class CompanionState:
                 "last_check_at": rel.get("last_check_at"),
                 "status": rel.get("last_status"),
                 "detail": rel.get("last_detail"),
+                # класс последнего отказа: `offline` окно перепроверяет само
+                "error_kind": rel.get("last_error_kind") or None,
                 "known_latest": rel_known_latest,
                 "staged_version": rel_staged_version,
                 "staged_signed": staged.get("signed"),

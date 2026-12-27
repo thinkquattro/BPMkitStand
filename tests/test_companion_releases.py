@@ -1236,3 +1236,21 @@ def test_check_forgets_previous_rollout_when_version_info_fails(env):
 
     assert state.releases["rollout"] is None
     assert state.releases["rollout_version"] is None
+
+
+def test_already_staged_file_is_not_downloaded_again(env):
+    """Вторая подготовка той же версии берёт готовый файл; испорченный качает заново."""
+    state, ctx = env
+    client, _blob_bytes, _meta_dict = _client()
+    first = releases.stage(client, state, ctx, "0.307.0")
+    assert first["reason"] == "staged" and len(client.file_calls) == 1
+
+    again = releases.stage(client, state, ctx, "latest")
+    assert again["reason"] == "already_staged" and again["path"] == first["path"]
+    assert "sidecar" not in again and len(client.file_calls) == 1
+    assert state.releases["last_status"] == "ok"
+
+    path = Path(first["path"])
+    path.write_bytes(b"x" + path.read_bytes()[1:])
+    assert releases.stage(client, state, ctx, "latest")["reason"] == "staged"
+    assert len(client.file_calls) == 2

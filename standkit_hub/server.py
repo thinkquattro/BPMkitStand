@@ -89,7 +89,7 @@ from standkit.models import (
     normalize_server_url,
 )
 from standkit.registry import Registry, RegistryError, default_registry_path
-from standkit.secrets import SecretError, delete_secret, has_secret, set_secret
+from standkit.secrets import SecretError, delete_secret, get_secret, has_secret, set_secret
 from standkit.tempfiles import create_exclusive
 from standkit_hub import bpmkit_cookbook as _bpmkit_cookbook
 from standkit_hub import bpmkit_secrets as _bpmkit_secrets
@@ -103,7 +103,7 @@ from standkit_hub import mcp_overview as _mcp_overview
 from standkit_hub import pick_dialog
 from standkit_hub import redis_min
 from standkit_hub import security as _security
-from standkit_hub import stand_probe
+from standkit_hub import server_probe, stand_probe
 from standkit_hub import self_version as _self_version
 from standkit_hub.agent_control import AgentControlError, AgentController
 from standkit_hub.logon_task import LogonTaskController, LogonTaskError
@@ -1049,6 +1049,9 @@ COMPANION_ACTION_ROUTES = {
     # попытки) — локально, без сети; ручная установка этих версий доступна и так.
     "/api/companion/clear-bad-versions": "clear_bad_versions",
 }
+
+#: Ручные скачивания, которые канал выполняет в фоновом потоке.
+COMPANION_BACKGROUND_ACTIONS = frozenset({"stage_update", "stage_installer"})
 
 #: Действия, которые умеют адресоваться к конкретной версии (тело
 #: ``{"version": "0.307.0"}``). Для остальных поле в теле игнорируется — молча,
@@ -2580,13 +2583,31 @@ def make_handler(
             body = self._read_json_body(max_bytes=max_body_bytes)
             if body is None:
                 return
+            # Токен из защищённого поля нужен только проверке BPMkit Server: из тела он вынут
+            # сразу, дальше идёт стандартным вводом CLI, в ответ и журнал не попадает.
+            to_server = str(body.get("transport") or "").strip().lower() == "server"
+            server_token = str(body.pop("server_token", None) or "") if to_server else ""
             forbidden = sorted(k for k in body if k in _REGISTER_FORBIDDEN_FIELDS)
             if forbidden:
                 self._send_json(400, {"error": f"поля {', '.join(forbidden)} не принимаются", "fields": forbidden})
                 return
-            bridge = self._secret_bridge(_load_config(config_path))
+            config = _load_config(config_path)
+            bridge = self._secret_bridge(config)
             stored = None if bridge is None else (lambda ref: bridge.state(ref) == TOKEN_PRESENT)
-            self._send_json(200, stand_probe.test_connection(body, secret_stored=stored))
+            probe = None
+            if to_server:
+                name = str(body.get("name") or "").strip()
+                ref = str(body.get("server_secret_ref") or "").strip() or (
+                    _SERVER_SECRET_REF.format(name=name) if name else "")
+                cli = (bridge.cli if bridge else None) or license_api.find_cli(config.companion)
+                if bridge is None and not server_token and ref and has_secret(ref):
+                    # pip-версия без BPMkit.exe хранит токен у себя: CLI его там не найдёт
+                    server_token = get_secret(ref)
+
+                def probe(url, stand):
+                    return server_probe.checks(cli, url, stand, token=server_token, ref=ref)
+            self._send_json(200, stand_probe.test_connection(
+                body, secret_stored=stored, server_probe=probe))
 
         def _api_fs_browse(self) -> None:
             """``POST /api/fs/browse {path}`` — подкаталоги для встроенного выбора папки (только с локальной машины)."""
@@ -3547,8 +3568,11 @@ def make_handler(
             """Секция ``companion`` свежего конфига — источник пути к CLI BPMkit."""
             return _load_config(config_path).companion
 
-        def _license_snapshot(self) -> dict:
-            snapshot = license_api.license_info(self._license_settings())
+        def _license_snapshot(self, *, wait_cli: bool = True) -> dict:
+            """``wait_cli=False`` -- экран: холодный CLI проверяет в фоне (поле ``checking``);
+            ответ на смену ключа ждёт точную сводку."""
+            read = license_api.license_info if wait_cli else license_api.license_snapshot
+            snapshot = read(self._license_settings())
             # последний результат пробы связи этого процесса хаба —
             # баннер «не может подтвердить лицензию» показывает его и после
             # перезагрузки вкладки. В кэш сводки не попадает (живёт своим сроком).
@@ -3577,7 +3601,7 @@ def make_handler(
 
         def _api_license_get(self) -> None:
             """Сводка лицензии. Конверт не запрашивается и наружу не уходит."""
-            self._send_json(200, self._license_snapshot())
+            self._send_json(200, self._license_snapshot(wait_cli=False))
 
         def _api_license_put(self) -> None:
             """Новый ключ текстом. В ответе — СВЕЖИЙ снимок, а не эхо запроса.
@@ -4007,7 +4031,10 @@ def make_handler(
                     # соединением с трейсбеком в консоли (http.server на не пойманном
                     # исключении не отвечает вовсе).
                     runner = _companion_runner.build_runner(config_path)
-                result = runner.run_action(action, version=version)
+                # Файл релиза и установщика -- сотни МБ: качает фоновый поток, запрос отвечает
+                # сразу, ход и отказ окно видит в `status.staging`.
+                extra = {"background": True} if action in COMPANION_BACKGROUND_ACTIONS else {}
+                result = runner.run_action(action, version=version, **extra)
             except Exception as exc:  # noqa: BLE001 - разбор ниже
                 # Ловится всё, а разбирается по типу. Отдельной ветки под
                 # ValueError здесь НЕТ намеренно: единственный ValueError,

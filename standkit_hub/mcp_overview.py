@@ -18,7 +18,11 @@ from __future__ import annotations
 import json
 import threading
 import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Optional
+from urllib.parse import urlsplit, urlunsplit
 
 from . import license_api
 from .config import HubConfig
@@ -32,6 +36,10 @@ _HOSTS_TTL_S = 60.0
 _HOSTS_TIMEOUT_S = 120.0
 #: Таймаут чтения токена (кнопка «Скопировать токен»).
 _TOKEN_TIMEOUT_S = 120.0
+
+#: Сколько ждём ответ ``/healthz`` сервера, к которому подключён хост, секунд.
+_SERVER_TIMEOUT_S = 4.0
+_HEALTH_MAX_BYTES = 256 * 1024
 
 _CACHE: dict = {}
 _LOCK = threading.Lock()
@@ -102,11 +110,56 @@ def _hosts_from_cli(cli: list, url: str, key: tuple, run: Callable) -> dict:
         text = (err or out or "").strip().splitlines()
         return {"ok": False, "clients": [],
                 "error": "CLI BPMkit не вернул список хостов" + (f": {text[-1]}" if text else ".")}
-    result = {"ok": True, "clients": [_client_row(c) for c in data["clients"]
-                                       if isinstance(c, dict)], "error": None}
+    clients = [_client_row(c) for c in data["clients"] if isinstance(c, dict)]
+    _add_server_versions(clients)
+    result = {"ok": True, "clients": clients, "error": None}
     with _LOCK:
         _CACHE[key] = (time.monotonic(), result)   # срок -- от конца, а не от начала запуска
     return result
+
+
+def _health_url(mcp_url: str) -> str:
+    """``https://хост/префикс/dev/mcp`` -> ``https://хост/префикс/healthz``; чужое -- ""."""
+    try:
+        parts = urlsplit(str(mcp_url or "").strip())
+    except ValueError:
+        return ""
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return ""
+    path = parts.path.rstrip("/")
+    for tail in ("/dev/mcp", "/mcp"):
+        if path.endswith(tail):
+            netloc = parts.netloc.rsplit("@", 1)[-1]
+            return urlunsplit((parts.scheme, netloc, path[:-len(tail)] + "/healthz", "", ""))
+    return ""
+
+
+def server_version(mcp_url: str) -> dict:
+    """Отвечает ли сервер, к которому подключён хост: ``{ok, version}``. Без токена."""
+    url = _health_url(mcp_url)
+    if not url:
+        return {"ok": False, "version": ""}
+    try:
+        with urllib.request.urlopen(url, timeout=_SERVER_TIMEOUT_S) as resp:
+            data = json.loads(resp.read(_HEALTH_MAX_BYTES).decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001 - нет связи, TLS, не JSON: сервер не ответил
+        return {"ok": False, "version": ""}
+    version = data.get("version") if isinstance(data, dict) else ""
+    return {"ok": True, "version": str(version or "")[:64]}
+
+
+def _add_server_versions(clients: list) -> None:
+    """``server`` у хостов, подключённых по сети: версия из ответа сервера, а не из маркера
+    процесса -- локального процесса MCP у них нет."""
+    rows = [c for c in clients if c["registered"] is True and c["transport"] == "remote"
+            and _health_url(c["url"])]
+    urls = sorted({c["url"] for c in rows})
+    if not urls:
+        return
+    with ThreadPoolExecutor(max_workers=min(8, len(urls))) as pool:
+        answers = dict(zip(urls, pool.map(server_version, urls)))
+    for row in rows:
+        row["server"] = answers[row["url"]]
 
 
 def _client_row(item: dict) -> dict:

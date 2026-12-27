@@ -952,7 +952,10 @@
                 <div class="mcp-card-sub" id="mcp-license-sub"></div>
               </div>
             </div>
-            <div class="mcp-state-note" id="mcp-state-note" hidden></div>
+            <div class="mcp-state-note" id="mcp-state-note" hidden>
+              <span id="mcp-state-text"></span>
+              <button type="button" class="link-btn" id="mcp-note-restart-btn" hidden>Перезапустить MCP</button>
+            </div>
             <div class="mcp-hosts-head">
               <h3>Хосты на этой машине</h3>
               <button type="button" class="secondary small" id="mcp-hosts-refresh-btn" title="Перечитать конфиги хостов">Обновить</button>
@@ -1052,6 +1055,7 @@
           <div class="settings-pane" data-pane="license">
             <h2>Лицензия</h2>
             <p id="license-error" class="error-text"></p>
+            <p id="license-checking" class="pane-note" role="status">Проверяем лицензию…</p>
 
             <div id="license-active" hidden>
               <div class="lic-card">
@@ -1528,7 +1532,7 @@
        срок лицензии, свежесть паттернов и сколько стендов работает. -->
   <footer class="statusline" id="statusline">
     <span id="sl-mcp">MCP <b id="sl-mcp-version">—</b></span>
-    <span id="sl-license"></span>
+    <span id="sl-license">лицензия проверяется…</span>
     <span id="sl-patterns" hidden></span>
     <span class="statusline-spacer"></span>
     <span id="sl-stands"></span>
@@ -1587,6 +1591,9 @@
           <button type="button" class="secondary" data-open-license>Открыть лицензию</button>
         </div>
 
+        <!-- сводка лицензии ещё не пришла: каналы видны без замка, кнопки ждут её. -->
+        <p id="upd-license-checking" class="pane-note" role="status" hidden>Лицензия проверяется, кнопки станут доступны после проверки.</p>
+
         <!-- исход помощника самообновления диспетчера — причина с путём к журналу и
              «Обновить установщиком» вместо вечного «Диспетчер обновляется…» (показ —
              app.js::renderHubRow). Вне строк редакций: отказ виден и тогда, когда
@@ -1638,7 +1645,6 @@
               <!-- предпросмотр «MCP A→B, диспетчер C→D» перед установкой
                    установщиком и строка «установщик выполняется». -->
               <div class="upd-meta" id="upd-installer-preview" hidden></div>
-              <div class="upd-detail" id="upd-installer-detail" hidden></div>
               <div class="upd-restart" id="upd-restart-note" hidden>
                 <strong id="upd-restart-title">MCP устарел</strong><span id="upd-restart-detail">: перезапустите ИИ-хост.</span> <button type="button" class="link-btn" data-open-pane="mcp">Открыть «MCP-сервер»</button>
               </div>

@@ -909,3 +909,86 @@ def test_store_falls_back_for_mcp_without_no_activate(cli_path, tmp_path, monkey
     assert err.value.to_dict().get("transient") is True  # UI перечитает фактическое состояние
     license_api.license_info(_settings(cli_path), run=info)
     assert len(info.calls) == 2, "после отказа записи сводка взята из кэша прежнего ключа"
+
+
+# --- экран лицензии не ждёт холодный CLI -----------------------------------------------
+@pytest.mark.parametrize("known", [True, False])
+def test_fast_snapshot_does_not_wait_for_cold_cli(cli_path, known):
+    """Медленный CLI: ответ сразу (последняя сводка либо «проверяется»), итог -- следующим
+    опросом; отказ CLI тоже доходит, а не превращается в вечную проверку."""
+    import threading
+
+    settings = _settings(cli_path)
+    if known:
+        license_api.license_info(settings, run=_Runs(), cache_ttl=0)
+    gate = threading.Event()
+    calls = []
+
+    def slow(argv):
+        calls.append(argv)
+        assert gate.wait(10)
+        return 2, "", "broken"
+
+    first = license_api.license_snapshot(settings, run=slow, wait=0.05)
+    again = license_api.license_snapshot(settings, run=slow, wait=0.05)
+    assert first["checking"] is True and again["checking"] is True and len(calls) == 1
+    assert first["edition"] == "companion"
+    assert first["status"] == (INFO_OK["status"] if known else "checking")
+
+    gate.set()
+    done = license_api.license_snapshot(settings, run=slow, wait=5)
+    assert "checking" not in done and done["check_failed"] is True and len(calls) == 1
+
+
+def test_fast_snapshot_after_key_change_never_shows_previous_key(cli_path):
+    """После записи/снятия ключа прежняя сводка не показывается, а ответ CLI, начатого до
+    смены ключа, в кэш не попадает."""
+    import threading
+
+    settings = _settings(cli_path)
+    license_api.license_info(settings, run=_Runs(), cache_ttl=0)
+    gate, started = threading.Event(), threading.Event()
+
+    def stale_run(argv):
+        started.set()
+        assert gate.wait(10)
+        return _Runs()(argv)
+
+    assert license_api.license_snapshot(settings, run=stale_run, wait=0.05)["checking"] is True
+    assert started.wait(5)
+    license_api.invalidate_cache()
+    gate.set()
+    fresh = dict(INFO_OK, licensee="Новый ключ")
+    snap = license_api.license_snapshot(settings, run=_Runs((0, json.dumps(fresh), "")), wait=0.05)
+    assert snap["licensee"] == "Новый ключ" and "checking" not in snap
+
+
+@pytest.mark.skipif(__import__("shutil").which("node") is None,
+                    reason="node недоступен в этой среде")
+def test_page_polls_while_license_is_being_checked(tmp_path):
+    """«Проверяется» без сводки -- не «нет лицензии»: снимок не применяется, опрос раз в 2 с."""
+    import shutil
+    import subprocess
+
+    from tests.test_gap604_updates_badge import _extract_function
+
+    js = (Path(server_module.__file__).parent / "web" / "app.js").read_text(encoding="utf-8")
+    script = "\n".join([
+        "let licenseRecheckTimer = null, lastLicense = null; const applied = [], waits = [];",
+        "const LICENSE_RECHECK_MS = 30000, LICENSE_CHECKING_POLL_MS = 2000;",
+        "const setTimeout = (f, ms) => { waits.push(ms); return 1; }, clearTimeout = () => {};",
+        "const applyLicense = (s) => { applied.push(s.status); lastLicense = s; };",
+        "const byId = () => ({}), describeApiError = String;",
+        "let reply = null; const apiGet = async () => reply;",
+        _extract_function(js, "refreshLicense"),
+        "(async () => { for (const r of [{status: 'checking', checking: true},",
+        "  {status: 'valid', checking: true}, {status: 'valid'}, {status: 'unavailable', check_failed: true}])",
+        "  { reply = r; await refreshLicense(); }",
+        "  console.log(JSON.stringify({applied, waits})); })();"])
+    path = tmp_path / "poll.js"
+    path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([shutil.which("node"), str(path)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == {"applied": ["valid", "valid", "unavailable"],
+                                       "waits": [2000, 2000, 30000]}
