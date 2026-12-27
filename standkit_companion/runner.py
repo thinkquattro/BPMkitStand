@@ -814,9 +814,10 @@ class CompanionRunner:
         elif mode == "notify" and check.get("available"):
             wanted = str(check.get("latest") or check.get("target") or "")
             if not check.get("requires_installer"):
-                with self._tracking("release", wanted):
+                with self._tracking("release", wanted) as settle:
                     staged = releases.stage(session.client, self._state, session.ctx,
                                             check.get("target") or "latest")
+                    settle(staged)
             else:
                 # версия ставится установщиком — заранее скачиваем и проверяем ЕГО
                 # (не запускаем: в режиме `notify` запуск — только кнопкой человека).
@@ -883,6 +884,40 @@ class CompanionRunner:
         self._bg_stage_thread = thread
         thread.start()
         return dict(info)
+
+    def _start_background_download(self, action: str, version: Optional[str]) -> dict:
+        """Ручное «Скачать»/«Скачать установщик» в фоновом потоке: запрос отвечает сразу,
+        ход и исход -- в `status()["staging"]`, как у скачивания после проверки."""
+        kind = "installer" if action == "stage_installer" else "release"
+        wanted = version if version and version != "latest" else str(
+            self._state.releases.get("known_latest") or "")
+        info = staging.begin(self.state_path, kind, wanted, self._wallclock())
+        if info is None:
+            return {"reason": "staging_in_progress",
+                    "staging": staging.snapshot(self.state_path)}
+        thread = threading.Thread(target=self._background_download_job,
+                                  args=(action, version, info),
+                                  name="companion-bg-stage", daemon=True)
+        self._bg_stage_thread = thread
+        thread.start()
+        return {"reason": "staging_started", "staging": dict(info)}
+
+    def _background_download_job(self, action: str, version: Optional[str], info: dict) -> None:
+        error = None
+        try:
+            with self._run_lock:
+                outcome = self._run_action_locked(action, self.settings(), version=version,
+                                                  trigger=None)
+            if isinstance(outcome, dict):
+                info["reason"] = outcome.get("reason")
+                info["version"] = str(outcome.get("version") or info["version"])
+        except CompanionError as exc:
+            error = exc.to_dict()
+        except Exception as exc:  # noqa: BLE001 - фоновый поток не имеет права умереть молча
+            error = {"kind": "unknown", "detail": f"{type(exc).__name__}: {exc}"}
+        finally:
+            info["error"] = error
+            staging.finish(self.state_path, info, self._wallclock())
 
     def _background_stage_job(self, session, check: dict, info: dict, kind: str) -> None:
         error = None
@@ -974,6 +1009,7 @@ class CompanionRunner:
         """
         detail = exc.detail or str(exc)
         self._state.mark(cycle, "error", f"{exc.title()}: {detail}" if detail else exc.title())
+        self._state.data[cycle]["last_error_kind"] = exc.kind
         self._save_state()
         runtime = self._runtime[cycle]
         if not exc.retriable:
@@ -1215,7 +1251,7 @@ class CompanionRunner:
         return self._execute(cycle, session, settings)
 
     def run_action(self, action: str, *, version: Optional[str] = None,
-                   trigger: Optional[str] = None) -> dict:
+                   trigger: Optional[str] = None, background: bool = False) -> dict:
         """Явное действие человека (кнопка UI, команда CLI) или автоматическое обновление.
 
         Отдельный вход, а не `run_cycle`, потому что `apply_update`, `rollback` и прочие
@@ -1237,6 +1273,10 @@ class CompanionRunner:
         подготовленного обновления получал бы жалобу на отсутствие CLI BPMkit — правдивую,
         но не имеющую отношения к его вопросу.
 
+        `background` — только для `stage_update` и `stage_installer`: скачивание идёт в
+        фоновом потоке, ответ сразу (`staging_started`), отказ — в `status()["staging"]`.
+        Без него (CLI) действие ждёт конца скачивания и бросает отказ наверх.
+
         Главный рубильник `settings.enabled` здесь НЕ проверяется, в отличие от
         `run_cycle`. Он гасит расписание и кнопки UI (`available_actions`), но не должен
         запрещать ручной запуск из CLI: выключенный канал обязан оставаться диагностируемым
@@ -1247,6 +1287,8 @@ class CompanionRunner:
         # Идёт скачивание (фон, плановый цикл, `auto`, кнопка «Скачать») — оно держит замок
         # прогонов, поэтому действие отвечает сразу, а окно показывает ход. `auto_update` —
         # вход задачи Планировщика без человека: он по-прежнему ждёт своей очереди.
+        if background and action in ("stage_update", "stage_installer"):
+            return self._start_background_download(action, version)
         settings = self.settings()
         if action == "auto_update":
             self._run_lock.acquire()

@@ -85,3 +85,51 @@ def test_saved_license_without_cli_stays_companion(monkeypatch, tmp_path):
     snap = license_api.license_info(settings)
     assert snap["edition"] == "companion" and snap["status"] == "valid"
     assert snap["stale"] is True and snap["check_failed"] is True
+
+
+def test_window_has_checking_view_until_license_is_known(tmp_path):
+    """Сводка лицензии ещё не пришла -- третий вид: строки каналов без замка, кнопки ждут."""
+    if NODE is None:
+        pytest.skip("node недоступен в этой среде")
+    js = _read_js()
+    names = ("licensePending", "licenseChannelOk", "updatesLockReason", "updatesLocked",
+             "applyUpdatesEditionView", "updateCompanionActions", "onUpdatesCheckClick")
+    script = "\n".join([
+        'const LICENSE_CHANNEL_STATUSES = ["valid", "expiring"];',
+        'const LICENSE_STATE_LABELS = {expired:["истекла"]};',
+        "let lastLicense = null, companionAvailable = true, companionBusy = false;",
+        "let lastCompanionStatus = {actions: {check_update: true}}, lastSelfVersion = null;",
+        "const els = {}, calls = [];",
+        "const byId = (id) => els[id] || (els[id] = {hidden: false, textContent: ''});",
+        "const btn = {id: 'updates-check-btn', dataset: {companionAction: 'check_update'}};",
+        "const document = {querySelectorAll: () => [btn]};",
+        "const updatesFooterText = () => 'footer', syncWhatsNewButtons = () => {},",
+        "  renderUpdatesElevationWarning = () => {}, releasesBlock = () => ({}), hubBlock = () => ({}),",
+        "  hubSelfUpdatePhase = () => '', actionUnavailableReason = () => '', updatesHubIsFrozen = () => true,",
+        "  toast = (t) => calls.push(t), runCompanionAction = () => calls.push('check'),",
+        "  runSelfVersionCheck = () => calls.push('pypi');",
+        "const COMPANION_DISABLED_REASON = '';",
+        *(_extract_function(js, n) for n in names),
+        "const view = () => { calls.length = 0; applyUpdatesEditionView(); onUpdatesCheckClick(btn);",
+        "  return [!byId('upd-paid-rows').hidden, !byId('upd-free-rows').hidden,",
+        "    !byId('upd-locked-banner').hidden, !byId('upd-license-checking').hidden,",
+        "    btn.disabled, calls.slice()]; };",
+        "const out = {pending: view()};",
+        "lastLicense = {edition: 'companion', status: 'valid'}; out.valid = view();",
+        "lastLicense = {edition: 'companion', status: 'expired'}; out.expired = view().slice(0, 5);",
+        "lastLicense = {edition: 'free', status: 'unavailable'}; out.free = view().slice(0, 4);",
+        "lastLicense = null; companionAvailable = false; out.noChannel = view().slice(0, 4);",
+        "console.log(JSON.stringify(out));"])
+    path = tmp_path / "pending.js"
+    path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([NODE, str(path)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    assert out["pending"][:5] == [True, False, False, True, True]
+    assert len(out["pending"][5]) == 1 and "проверяется" in out["pending"][5][0]
+    assert out["valid"] == [True, False, False, False, False, ["check"]]
+    assert out["expired"] == [True, False, True, False, True]
+    assert out["free"] == [False, True, False, False]
+    assert out["noChannel"] == [False, True, False, False]
+    assert 'id="upd-license-checking"' in (WEB_DIR / "index.html").read_text(encoding="utf-8")

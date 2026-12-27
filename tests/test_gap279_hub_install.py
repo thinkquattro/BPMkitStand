@@ -308,8 +308,10 @@ def test_hub_stage_installer_route(tmp_path, monkeypatch, popen_calls):
                             body={"version": VERSION})
 
     assert status == 200, body
-    assert body["result"]["reason"] == "installer_staged"
-    assert body["status"]["actions"]["apply_installer"] is True
+    # файл качает фоновый поток: запрос отвечает сразу, итог -- в статусе
+    assert body["result"]["reason"] == "staging_started"
+    assert runner.wait_background_stage(10.0)["reason"] == "installer_staged"
+    assert runner.status()["actions"]["apply_installer"] is True
     assert popen_calls == [], "подготовка установщик НЕ запускает"
 
 

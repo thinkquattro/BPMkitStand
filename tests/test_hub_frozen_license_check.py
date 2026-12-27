@@ -77,6 +77,7 @@ def _run_node(tmp_path) -> dict:
             "let lastAction = null;",
             "let calls = { companion: 0, self: 0, toast: [] };",
             "function licenseChannelOk() { return LIC_OK; }",
+            "function licensePending() { return false; }",
             "function runCompanionAction(action, btn) { calls.companion += 1; lastAction = action; }",
             "function runSelfVersionCheck(btn) { calls.self += 1; }",
             "function toast(msg) { calls.toast.push(msg); }",

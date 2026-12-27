@@ -156,7 +156,7 @@ def _run_pane(tmp_path, scenario: str) -> dict:
         pytest.skip("node недоступен в этой среде")
     js = _APP_JS.read_text(encoding="utf-8")
     names = ("releasesBlock", "parseVersion", "compareVersions", "pluralRu", "inHosts",
-             "mcpRuntimeView", "mcpRuntimeFromProcesses", "currentMcpRuntime", "mcpChipModel",
+             "mcpRuntimeView", "staleHosts", "licensePending", "mcpRuntimeFromProcesses", "currentMcpRuntime", "mcpChipModel",
              "renderMcpChip", "setMcpCard", "renderMcpPane", "refreshMcpOverview",
              "refreshMcpSection", "refreshCompanionStatus", "setupMcpPane", "selectSettingsPane")
     seq = re.findall(r"^  let (?:mcpDataSeq|companionStatusSeq|mcpOverviewSeq) = 0;$", js, re.M)
@@ -242,3 +242,66 @@ def test_opening_section_and_refresh_button_ask_processes_anew(tmp_path):
     assert out["calls"] == ["/api/companion/status", "/api/mcp/overview?force=1"]
     # после «Перезапустить MCP» завершённый процесс не висит, пока overview ждёт CLI
     assert out["restarted"]["card"] == "не запущен"
+
+
+def test_pane_groups_processes_and_folds_other_hosts(tmp_path):
+    """Два процесса старой версии -- одна фраза и одна строка; ненайденные хосты свёрнуты."""
+    js = _APP_JS.read_text(encoding="utf-8")
+    real = "".join(_js_function(js, n) for n in ("renderMcpHosts", "hostNowCell",
+                                                 "hostConnectedCell", "hostBlockTarget"))
+    out = _run_pane(tmp_path, real.replace("renderMcpHosts(", "realHosts(", 1) + """
+  const escapeHtml = String, escapeAttr = String; let mcpOtherHostsOpen = false;
+  els["mcp-hosts-tbody"] = { innerHTML: "", querySelectorAll: () => [] };
+  const old = (pid) => ({ pid, version: "1.5.162", host_label: "Claude Desktop", host_id: "claude_desktop" });
+  const procs = [old(1), old(2)];
+  const rt = mcpRuntimeFromProcesses(procs, "1.5.163");
+  const host = (id, label, more) => Object.assign({ id, label, found: false, registered: false,
+    transport: "", url: "", snippet_stdio: "x" }, more);
+  lastMcpOverview = { hosts: { clients: [host("claude_desktop", "Claude Desktop", { found: true, registered: true }),
+    host("dsh", "DeepSeek Harness", { found: true, registered: true, transport: "remote",
+      url: "https://srv.example/dev/mcp", server: { ok: true, version: "1.5.160" } }),
+    host("cursor", "Cursor", { registered: true, transport: "remote",
+      url: "https://off.example/dev/mcp", server: { ok: false, version: "" } }),
+    host("koda", "Koda"), host("trae", "Trae")] } };
+  realHosts(procs, "1.5.163"); const folded = els["mcp-hosts-tbody"].innerHTML;
+  mcpOtherHostsOpen = true; realHosts(procs, "1.5.163");
+  console.log(JSON.stringify({ line: mcpRuntimeView({ mcp_runtime: rt, current_version: "1.5.163" }).line,
+    folded, open: els["mcp-hosts-tbody"].innerHTML }));
+""")
+    assert out["line"] == ("Claude Desktop: работает 1.5.162 (2 процесса), установлена 1.5.163 "
+                           "— перезапустите хост")
+    folded = out["folded"]
+    assert folded.count("работает 1.5.162") == 1 and "(2 процесса, старая)" in folded
+    assert "да, BPMkit Server srv.example" in folded and "сервер 1.5.160" in folded
+    assert "сервер не отвечает" in folded
+    assert "Другие хосты (2)" in folded and "Koda" not in folded
+    assert "Блок для Koda" in out["open"] and "Блок для Trae" in out["open"]
+
+
+def test_overview_asks_remote_server_version_without_token(monkeypatch):
+    """Версия хоста, подключённого к BPMkit Server, -- из /healthz самого сервера."""
+    asked = []
+
+    class _Resp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, _limit):
+            return b'{"status": "ok", "version": "1.5.160"}'
+
+    def fake_open(url, timeout=None):
+        asked.append(url)
+        if "off.example" in url:
+            raise OSError("нет связи")
+        return _Resp()
+
+    monkeypatch.setattr(mcp_overview.urllib.request, "urlopen", fake_open)
+    rows = [{"registered": True, "transport": "remote", "url": url} for url in (
+        "https://srv.example/bpm/dev/mcp", "https://off.example/dev/mcp", "file:///etc/mcp")]
+    mcp_overview._add_server_versions(rows)
+    assert rows[0]["server"] == {"ok": True, "version": "1.5.160"}
+    assert rows[1]["server"] == {"ok": False, "version": ""} and "server" not in rows[2]
+    assert sorted(asked) == ["https://off.example/healthz", "https://srv.example/bpm/healthz"]

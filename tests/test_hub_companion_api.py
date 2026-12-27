@@ -138,7 +138,7 @@ class _StubRunner:
         self._status = status if status is not None else _stub_status()
 
     # -- то, что зовёт хаб ------------------------------------------------------
-    def run_action(self, action, *, version=None):
+    def run_action(self, action, *, version=None, background=False):
         self.calls.append((action, version))
         if self._error is not None:
             raise self._error

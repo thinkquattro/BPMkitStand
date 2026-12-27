@@ -777,13 +777,18 @@ def _server_checks(params: dict) -> list[dict]:
     status = health.check_server_stand(Stand.from_dict("__test__", {"transport": "server",
                                                                     "server_url": url}))
     if status.http == ProbeState.OK:
-        return [_check("server.healthz", "BPMkit Server", "ok",
-                       f"{url} отвечает; токен и имя стенда эта проверка не проверяет")]
+        rows = [_check("server.healthz", "BPMkit Server", "ok", f"{url} отвечает")]
+        probe = params.get("_server_probe")
+        if probe is None:
+            return rows + [_check("server.token", "Токен", "skip",
+                                  "токен и имя стенда не проверены: проверяет их BPMkit")]
+        return rows + probe(url, str(record["server_stand"] or ""))
     return [_check("server.healthz", "BPMkit Server", "fail",
                    status.details.get("http_reason") or "сервер не ответил")]
 
 
-def test_connection(params: Any, *, secret_stored: Optional[Callable[[str], bool]] = None) -> dict:
+def test_connection(params: Any, *, secret_stored: Optional[Callable[[str], bool]] = None,
+                    server_probe: Optional[Callable[[str, str], list]] = None) -> dict:
     """Кнопка «Тест»: построчные проверки введённых данных до сохранения.
 
     ``params`` — поля формы (transport, stand_dir, logs_dir, stand_host, stand_port,
@@ -793,14 +798,17 @@ def test_connection(params: Any, *, secret_stored: Optional[Callable[[str], bool
 
     ``secret_stored(ref)`` — есть ли секрет в хранилище BPMkit (его значение сюда не попадает).
 
+    ``server_probe(адрес, имя стенда)`` — строки проверки токена, имени стенда и версии
+    BPMkit Server (``server_probe.checks``); токен знает вызывающий, сюда он не попадает.
+
     Возвращает ``{"ok": bool, "checks": [{id, label, status, message}]}``; ``ok`` —
     нет ни одной проверки со статусом ``fail`` (``warn``/``skip`` — не ошибка).
     """
     if not isinstance(params, dict):
         return {"ok": False, "checks": [_check("params", "Параметры", "fail", "ожидался объект с полями формы")]}
-    params = dict(params, _secret_stored=secret_stored)
+    params = dict(params, _secret_stored=secret_stored, _server_probe=server_probe)
     if str(params.get("transport") or "").strip().lower() == "server":
-        # С этой машины у стенда BPMkit Server проверяется только сам сервер (без токена).
+        # У стенда BPMkit Server с этой машины видны сам сервер, токен, имя стенда и версия.
         groups = [_server_checks]
     else:
         groups = [_dir_checks, _site_checks, _db_checks, _redis_checks]

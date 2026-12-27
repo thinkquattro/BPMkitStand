@@ -1282,8 +1282,9 @@ def _stage_artifact(client, state, ctx, check: dict, version: str) -> dict:
     if staged_exe and _same_version(staged_exe.get("version"), version):
         return _artifact("exe", staged_exe, reused=True)
     exe_target = target if target != "latest" else (check.get("target") or "latest")
-    with staging.tracking(state.path, "release", version):
+    with staging.tracking(state.path, "release", version) as settle:
         record = releases.stage(client, state, ctx, exe_target)
+        settle(record)
     return _artifact("exe", record, reused=False)
 
 

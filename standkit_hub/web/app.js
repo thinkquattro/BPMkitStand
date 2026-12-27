@@ -1097,6 +1097,8 @@
       ? `Есть ошибки: ${fails}`
       : warns
       ? "Ошибок нет, есть замечания"
+      : checks.some((c) => c.status === "skip" && c.id.startsWith("server."))
+      ? "Ошибок нет, но проверено не всё"
       : "Все проверки пройдены";
     list.appendChild(summary);
     checks.forEach((c) => {
@@ -1128,12 +1130,18 @@
       const parsed = parseStandUrl(payload.stand_url);
       if (parsed.ok) payload.stand_port = parsed.effectivePort;
     }
+    if (payload.transport === "server") {
+      // Ещё не сохранённый токен проверяется из поля формы; пустое поле -- из хранилища.
+      const token = form.elements.namedItem("server_token");
+      if (token && token.value.trim()) payload.server_token = token.value.trim();
+    }
     btn.disabled = true;
     list.hidden = false;
     list.textContent = "";
     const wait = document.createElement("li");
     wait.className = "rt-row rt-skip";
-    wait.textContent = "Проверяем…";
+    wait.textContent = payload.transport === "server"
+      ? "Проверяем… первый запуск BPMkit может занять до минуты" : "Проверяем…";
     list.appendChild(wait);
     try {
       const data = await apiSend("POST", "/api/stands/test-connection", payload);
@@ -3687,6 +3695,11 @@
   // действующая. Пакет standkit_companion ставится с pip всем, поэтому одного
   // companionAvailable мало: без лицензии пользователь должен видеть свободный вид
   // (диспетчер по PyPI), а не четыре канала, которые ему не работают.
+  /** Сводка лицензии ещё не пришла (холодный CLI): это не «лицензии нет». */
+  function licensePending() {
+    return lastLicense === null;
+  }
+
   function licenseChannelOk() {
     const lic = lastLicense || {};
     return lic.edition === "companion" && LICENSE_CHANNEL_STATUSES.indexOf(lic.status) >= 0;
@@ -3766,6 +3779,11 @@
   function describeAutoEvent(event, current, next) {
     if (!event || !event.kind) return "";
     const when = event.at ? ` ${describeMoment(event.at)}` : "";
+    // неудача версии, которая уже стоит (или старше), -- закрытая история, а не состояние.
+    if (["install_failed", "install_deferred", "elevation_required"].indexOf(event.kind) >= 0 &&
+        event.to && current && compareVersions(current, event.to) >= 0) {
+      return "";
+    }
     const from = event.from || "прежней";
     const to = event.to || "новой";
     // событие про версию старше установленной (поставили установщиком/кнопкой) — это
@@ -3806,11 +3824,16 @@
     artifact_version_mismatch: (v) => `Скачанный файл не совпал с версией ${v} — автоматическая установка пропущена`,
   };
 
-  function describeAutoDecision(decision, current) {
+  function describeAutoDecision(decision, current, installerRequired) {
     if (!decision || !decision.reason) return "";
     if (decision.decision === "applied" || decision.decision === "rolled_back") return "";
     // решение про версию, которая уже установлена (или старше), — устарело.
     if (decision.version && current && !isNewerVersion(decision.version, current)) return "";
+    // версию ставит установщик: обещание «поставится сама» спорило бы с кнопкой строки MCP.
+    if (installerRequired &&
+        ["ring", "mcp_running", "rollout_unknown", "pending_restart"].indexOf(decision.reason) >= 0) {
+      return "";
+    }
     const text = AUTO_REASON_TEXT[decision.reason];
     return text ? text(decision.version || "обновления") : "";
   }
@@ -3849,7 +3872,8 @@
     }
     const reasonEl = byId("upd-auto-reason");
     if (reasonEl) {
-      let text = mode === "auto" ? describeAutoDecision(rel.last_auto_decision, rel.current_version) : "";
+      let text = mode === "auto" ? describeAutoDecision(rel.last_auto_decision, rel.current_version,
+        !!(rel.update_available && rel.requires_installer)) : "";
       if (status && status.settings_problem) text = AUTO_REASON_TEXT.settings_unreadable();
       reasonEl.hidden = !text;
       reasonEl.textContent = text;
@@ -3904,6 +3928,13 @@
       // `typeof` — функция живёт и в песочнице тестов, где состояния окна нет.
       const status = typeof lastCompanionStatus === "undefined" ? null : lastCompanionStatus;
       const mode = ((status && status.settings) || {}).update_mode;
+      const rel = status ? releasesBlock(status) : {};
+      if (rel.update_available && rel.requires_installer) {
+        const view = mcpUpdateView(status);
+        const press = view.installInstaller ? " — нажмите «Установить»"
+          : view.stageInstaller ? " — нажмите «Скачать установщик»" : "";
+        return `Версия ${rel.known_latest || ""} требует установщика BPMkit${press}`;
+      }
       if (mode === "auto" && autoInstallsByButton(status)) return "Скачивание — заранее, установка — по вашей кнопке";
       if (mode === "auto") return "Обновления MCP ставятся автоматически; новая версия включится после перезапуска приложения";
       if (mode === "off") return "Проверка новых версий MCP выключена";
@@ -3917,7 +3948,11 @@
     const paid = !!companionAvailable && licenseChannelOk();
     // заблокированный вид — те же 4 канала (только чтение) + причина.
     const locked = !paid && updatesLocked();
-    const showChannels = paid || locked;
+    // третий вид: лицензия проверяется -- те же каналы без замка, кнопки ждут сводку.
+    const pending = !!companionAvailable && licensePending();
+    const showChannels = paid || locked || pending;
+    const checkingNote = byId("upd-license-checking");
+    if (checkingNote) checkingNote.hidden = !pending;
     const paidRows = byId("upd-paid-rows");
     const freeRows = byId("upd-free-rows");
     if (paidRows) paidRows.hidden = !showChannels;
@@ -3938,7 +3973,7 @@
     if (footerNote) {
       footerNote.textContent = locked
         ? "Канал обновлений заблокирован до восстановления лицензии"
-        : updatesFooterText(paid, lastSelfVersion);
+        : pending ? "" : updatesFooterText(paid, lastSelfVersion);
     }
     updateCompanionActions(lastCompanionStatus);
     // правка владельца: кнопка переехала в шапку и теперь несёт SVG-иконку
@@ -4141,53 +4176,25 @@
     return `MCP ${mcpFrom} → ${staged.version}, диспетчер ${hubFrom} → ${hubTo}.`;
   }
 
+  /** Кнопки установщика и предпросмотр «MCP A→B, диспетчер C→D». Фразу состояния пишет
+   * renderMcpRow по mcpUpdateView: в строке она одна. */
   function renderInstallerRow(status) {
-    const staged = pendingInstaller(status);
-    const rel = releasesBlock(status);
-    // `update_available` сервера (посегментно), а не строковое неравенство.
-    const hasNew = !!rel.update_available;
-    const installerRequired = hasNew && !!rel.requires_installer;
-
+    const view = mcpUpdateView(status);
     const installBtn = byId("upd-installer-btn");
     if (installBtn) {
-      installBtn.hidden = !staged;
-      if (staged && !companionBusy && installBtn.dataset.idleLabel === undefined) {
+      installBtn.hidden = !view.installInstaller;
+      if (view.installInstaller && !companionBusy && installBtn.dataset.idleLabel === undefined) {
         // 02.10.2026: версия уже в чипе справа («доступна X») — на кнопке только стрелка к нему.
         installBtn.textContent = "Установить →";
       }
     }
-    // Установщик готов, а тихая подмена бинаря этой версии недоступна —
-    // две кнопки «Установить» рядом только путали бы: остаётся одна, установщиком.
-    const replaceBtn = byId("upd-install-btn");
-    if (replaceBtn) {
-      // этот блок только ПРЯЧЕТ кнопку при готовом установщике; показывает её
-      // renderMcpRow (по update_available). Раньше здесь же было «иначе показать» —
-      // и «Установить» висела без всякого обновления.
-      if (staged) replaceBtn.hidden = true;
-    }
     const stageBtn = byId("upd-installer-stage-btn");
-    if (stageBtn) stageBtn.hidden = !(installerRequired && !staged);
+    if (stageBtn) stageBtn.hidden = !view.stageInstaller;
 
     const preview = byId("upd-installer-preview");
     if (preview) {
-      preview.hidden = !staged;
-      if (staged) preview.textContent = installerPreviewText(status, staged);
-    }
-    // Плашка — две строки; что именно обновит установщик и что будет дальше — в подсказке.
-    const installerNote = staged
-      ? `Установщик ${staged.version} проверен. Закройте Claude Desktop и нажмите «Установить».`
-      : "";
-    const installerHint = staged
-      ? "Обновит MCP-сервер, диспетчер, скиллы и документацию. " +
-        `${INSTALL_CLOSE_APPS_NOTE} ${INSTALL_CLOSE_APPS_DETAILS}`
-      : "";
-
-    const launched = installerBlock(status).launched;
-    if (launched && launched.running) {
-      setDetail("upd-installer-detail",
-        `Установщик ${launched.version || ""} выполняется — диспетчер перезапустится сам.`);
-    } else {
-      setDetail("upd-installer-detail", installerNote, installerHint);
+      preview.hidden = !view.installInstaller;
+      if (view.installInstaller) preview.textContent = installerPreviewText(status, pendingInstaller(status));
     }
   }
 
@@ -4634,6 +4641,12 @@
   async function repairHubByInstaller(btn) {
     const ready = () => pendingInstaller(lastCompanionStatus) || pendingHubInstaller(lastCompanionStatus);
     if (!ready()) await runCompanionAction("stage_installer", btn);
+    // Скачивание идёт в фоне: ждём его, пока окно открыто, и сразу предлагаем установку.
+    const downloading = () => ((lastCompanionStatus && lastCompanionStatus.staging) || {}).running;
+    while (!ready() && downloading() && updatesDialogIsOpen()) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      await refreshCompanionStatus({ quiet: true });
+    }
     if (ready()) {
       await installUpdateFlow(btn);
       return;
@@ -4976,7 +4989,10 @@
     return `${(n / 1048576).toFixed(1).replace(".", ",")} МБ`;
   }
 
-  /** что показывать в строке MCP окна «Обновления».
+  /** что показывать в строке MCP окна «Обновления»: ОДНО состояние (`state`), одна фраза
+   * (`detail`) и не больше одного действия. Состояния: `none`, `available` (версия
+   * известна, файла нет), `downloading`, `staged_binary`, `staged_installer`,
+   * `installer_running`, `error`.
    *
    * Видимость и доступность кнопок считаются по ОДНОМУ условию: «Установить» —
    * только при `actions.apply_update` (файл версии скачан и проверен), иначе она
@@ -4988,40 +5004,76 @@
     const rel = releasesBlock(status);
     const actions = (status && status.actions) || {};
     const hasNew = !!rel.update_available;
-    const installerRequired = hasNew && !!rel.requires_installer;
-    const staged = rel.staged_version || "";
     const latest = rel.known_latest || "";
+    const installer = pendingInstaller(status);
+    const launched = installerBlock(status).launched;
+    const staging = (status && status.staging) || {};
     const view = {
-      // при готовом установщике (он обновляет всё сразу) кнопка тихой подмены не
-      // показывается: в строке одна «Установить» — установщиком (клиент 08.12.2026).
-      install: hasNew && !installerRequired && actions.apply_update === true &&
-        !pendingInstaller(status),
-      stage: hasNew && !installerRequired && !staged,
+      state: "none",
+      install: false,
+      stage: false,
+      installInstaller: false,
+      stageInstaller: false,
       stageLabel: "Скачать",
       stageState: "",
       detail: "",
       hint: "",
       rollback: !!rel.rollback_available && !hasNew,
     };
-    if (!view.stage) return view;
+    if (launched && launched.running) {
+      view.state = "installer_running";
+      view.detail = `Установщик ${launched.version || ""} выполняется — диспетчер перезапустится сам.`;
+      return view;
+    }
+    // при готовом установщике (он обновляет всё сразу) кнопка тихой подмены не
+    // показывается: в строке одна «Установить» — установщиком (клиент 08.12.2026).
+    if (installer) {
+      view.state = "staged_installer";
+      view.installInstaller = true;
+      view.detail = `Версия ${installer.version} скачана и проверена — нажмите «Установить».`;
+      return view;
+    }
+    if (!hasNew) return view;
+    if (!rel.requires_installer && rel.staged_version) {
+      view.state = "staged_binary";
+      view.install = actions.apply_update === true;
+      view.detail = `Версия ${rel.staged_version} скачана и проверена` +
+        (view.install ? " — нажмите «Установить»." : ".");
+      return view;
+    }
+    if (staging.running && (staging.kind === "release" || staging.kind === "installer")) {
+      view.state = "downloading";
+      view.detail = `Версия ${latest || staging.version || ""} скачивается.`;
+      return view;
+    }
+    if (rel.requires_installer) {
+      view.state = "available";
+      view.stageInstaller = true;
+      view.detail = `Версия ${latest} ставится установщиком — нажмите «Скачать установщик».`;
+      return view;
+    }
+    view.stage = true;
     const done = Number(rel.resume_bytes) || 0;
     const total = Number(rel.resume_size_bytes) || 0;
     const progress = done > 0
       ? `скачано ${formatMegabytes(done)}${total > done ? ` из ${formatMegabytes(total)}` : ""}, докачка продолжится с места`
       : "";
     if (rel.status === "error") {
+      view.state = "error";
       view.stageState = "error";
       view.stageLabel = "Повторить";
       const reason = String(rel.detail || "").trim() || "причина не сообщена";
       view.detail = `Версия ${latest} не скачана — нажмите «Повторить».`;
       view.hint = reason + (progress ? ` (${progress})` : "");
     } else if (done > 0) {
+      view.state = "available";
       view.stageState = "partial";
       view.stageLabel = "Докачать";
       view.detail = `Версия ${latest}: скачано ${formatMegabytes(done)}` +
         `${total > done ? ` из ${formatMegabytes(total)}` : ""} — нажмите «Докачать».`;
       view.hint = "Докачка продолжится с места остановки.";
     } else {
+      view.state = "available";
       view.stageState = "pending";
       view.detail = `Версия ${latest} ещё не скачана — нажмите «Скачать».`;
       view.hint = "Установка станет доступна после проверки файла.";
@@ -5044,6 +5096,18 @@
     return n % 10 === 1 && n % 100 !== 11 ? `в ${n} хосте` : `в ${n} хостах`;
   }
 
+  /** Процессы старой версии одной записью на хост: «1.5.162 (2 процесса)». */
+  function staleHosts(stale) {
+    const rows = [];
+    (stale || []).forEach((item) => {
+      const row = rows.find((r) => r.host === item.host && r.version === item.version);
+      if (row) row.count += 1;
+      else rows.push({ host: item.host, version: item.version, count: 1 });
+    });
+    return rows.map((r) => Object.assign(r, { text: r.version +
+      (r.count > 1 ? ` (${r.count} ${pluralRu(r.count, "процесс", "процесса", "процессов")})` : "") }));
+  }
+
   /** Состояние MCP из блока releases статуса канала (поле mcp_runtime). */
   function mcpRuntimeView(rel) {
     const rt = rel && rel.mcp_runtime;
@@ -5058,12 +5122,12 @@
       };
     }
     if (rt.state === "stale") {
-      const staleText = (rt.stale || [])
-        .map((item) => `в ${item.host} работает ${item.version}`)
-        .join(", ");
+      const staleText = staleHosts(rt.stale)
+        .map((item) => `${item.host}: работает ${item.text}`)
+        .join("; ");
       return {
         state: "stale",
-        line: `Работает старая: ${staleText}` + (installed ? `, установлена ${installed}.` : "."),
+        line: `${staleText}${installed ? `, установлена ${installed}` : ""} — перезапустите хост`,
         staleText,
       };
     }
@@ -5137,8 +5201,8 @@
       const first = (rt.stale || [])[0] || {};
       text = `MCP ${first.version || rt.running_version || ""} · работает старая`;
       cls = "is-stale";
-      title = `Работает старая версия MCP (${(rt.stale || []).map((x) => `${x.host}: ${x.version}`).join(", ")})` +
-        (installed ? `, установлена ${installed}` : "") + ". Нажмите, чтобы открыть раздел «MCP-сервер».";
+      title = `${mcpRuntimeView({ mcp_runtime: rt, current_version: installed }).line}. ` +
+        "Нажмите, чтобы открыть раздел «MCP-сервер».";
     } else if (rt.state === "running") {
       text = `MCP ${rt.running_version || installed} · работает ${inHosts(rt.count || 0)}`;
       cls = "is-running";
@@ -5156,7 +5220,7 @@
 
   let lastMcpOverview = null;
   let mcpOverviewBusy = false;
-  let mcpShowAllHosts = false;
+  let mcpOtherHostsOpen = false;
 
   async function refreshMcpOverview(force) {
     if (mcpOverviewBusy) return;
@@ -5211,26 +5275,40 @@
     }
     const licLabel = lic.status ? (LICENSE_STATE_LABELS[lic.status] || [lic.status])[0] : "";
     const licOk = LICENSE_CHANNEL_STATUSES.indexOf(lic.status) >= 0;
-    setMcpCard("mcp-license", licLabel || "нет лицензии", licOk ? "is-ok" : "is-muted",
+    setMcpCard("mcp-license", licLabel || (licensePending() ? "проверяется…" : "нет лицензии"), licOk ? "is-ok" : "is-muted",
       [lic.tier_label || lic.tier, lic.licensee].filter(Boolean).join(", "));
 
     const note = byId("mcp-state-note");
     const view = mcpRuntimeView({ mcp_runtime: rt, current_version: installed });
     if (note) {
       note.hidden = !view.line;
-      note.textContent = view.line;
+      byId("mcp-state-text").textContent = view.line;
+      // «Перезапустить MCP» рядом с фразой нужна, только когда работает старая версия
+      byId("mcp-note-restart-btn").hidden = view.state !== "stale";
       note.className = "mcp-state-note" + (view.state === "stale" ? " is-stale" : "");
     }
     renderMcpHosts(procs, installed);
   }
 
-  function hostNowCell(procs, installed) {
+  function hostNowCell(procs, installed, row) {
+    // стенды ведёт сервер по сети: локального процесса у такого хоста нет
+    if (!procs.length && row && row.transport === "remote" && row.server) {
+      return row.server.ok
+        ? `<span class="mcp-now-run">сервер ${escapeHtml(row.server.version || "отвечает, версия неизвестна")}</span>`
+        : '<span class="mcp-now-stale">сервер не отвечает</span>';
+    }
     if (!procs.length) return '<span class="mcp-no">не запущен</span>';
-    return procs.map((p) => {
-      const stale = installed && compareVersions(installed, p.version) > 0;
+    const byVersion = {};
+    procs.forEach((p) => { (byVersion[p.version] = byVersion[p.version] || []).push(p); });
+    return Object.keys(byVersion).map((version) => {
+      const list = byVersion[version];
+      const stale = installed && compareVersions(installed, version) > 0;
       const cls = stale ? "mcp-now-stale" : "mcp-now-run";
-      const tip = `pid ${p.pid}` + (p.started_at ? `, с ${new Date(p.started_at).toLocaleString("ru-RU")}` : "");
-      return `<span class="${cls}" title="${escapeAttr(tip)}">работает ${escapeHtml(p.version)}${stale ? " (старая)" : ""}</span>`;
+      const tip = list.map((p) => `pid ${p.pid}` +
+        (p.started_at ? `, с ${new Date(p.started_at).toLocaleString("ru-RU")}` : "")).join("; ");
+      const marks = [list.length > 1 ? `${list.length} ${pluralRu(list.length, "процесс", "процесса", "процессов")}` : "",
+        stale ? "старая" : ""].filter(Boolean).join(", ");
+      return `<span class="${cls}" title="${escapeAttr(tip)}">работает ${escapeHtml(version)}${marks ? ` (${marks})` : ""}</span>`;
     }).join("<br>");
   }
 
@@ -5238,10 +5316,15 @@
     if (row.registered === true) {
       if (row.transport === "remote") {
         let port = "";
+        let url = null;
         try {
-          port = new URL(row.url).port;
+          url = new URL(row.url);
+          port = url.port;
         } catch (e) {
           port = "";
+        }
+        if (url && /\/dev\/mcp\/?$/.test(url.pathname)) {
+          return `<span class="mcp-yes" title="${escapeAttr(row.url)}">да, BPMkit Server ${escapeHtml(url.host)}</span>`;
         }
         return `<span class="mcp-yes" title="${escapeAttr(row.url || "")}">да, по сети${port ? " :" + escapeHtml(port) : ""}</span>`;
       }
@@ -5283,9 +5366,8 @@
       if (p.host_id) (byHost[p.host_id] = byHost[p.host_id] || []).push(p);
       else unmatched.push(p);
     });
-    const rows = hosts.filter((h) =>
-      mcpShowAllHosts || h.found || h.registered === true || byHost[h.id]);
-    let html = rows.map((h) => {
+    const inUse = (h) => h.found || h.registered === true || byHost[h.id];
+    const rowHtml = (h) => {
       const target = hostBlockTarget(h);
       const tip = `Блок BPMkit для ${target.short}: ${target.what}, с путём к BPMkit.exe. ` +
         `Куда вставить: ${target.where}` +
@@ -5296,23 +5378,25 @@
         ? `<button type="button" class="secondary small" data-mcp-copy="${escapeAttr(h.id)}" title="${escapeAttr(tip)}">Блок для ${escapeHtml(target.short)}</button>`
         : "";
       return `<tr><td>${escapeHtml(h.label)}${h.found ? "" : '<span class="mcp-host-hint">не найден на машине</span>'}</td>` +
-        `<td>${hostConnectedCell(h)}</td><td>${hostNowCell(byHost[h.id] || [], installed)}</td>` +
+        `<td>${hostConnectedCell(h)}</td><td>${hostNowCell(byHost[h.id] || [], installed, h)}</td>` +
         `<td class="mcp-host-copy">${copy}</td></tr>`;
-    }).join("");
+    };
+    let html = hosts.filter(inUse).map(rowHtml).join("");
     unmatched.forEach((p) => {
       html += `<tr><td>${escapeHtml(p.host_label || "неизвестный хост")}</td><td><span class="mcp-no">неизвестно</span></td>` +
         `<td>${hostNowCell([p], installed)}</td><td></td></tr>`;
     });
-    const hidden = hosts.length - rows.length;
-    if (hidden > 0) {
-      html += `<tr><td colspan="4"><button type="button" class="link-btn" id="mcp-hosts-all-btn">Показать все хосты (ещё ${hidden})</button></td></tr>`;
+    const others = hosts.filter((h) => !inUse(h));
+    if (others.length) {
+      html += `<tr><td colspan="4"><button type="button" class="link-btn" id="mcp-hosts-other-btn" aria-expanded="${mcpOtherHostsOpen}">${mcpOtherHostsOpen ? "▾" : "▸"} Другие хосты (${others.length})</button></td></tr>`;
+      if (mcpOtherHostsOpen) html += others.map(rowHtml).join("");
     }
     if (!html) {
       html = `<tr><td colspan="4" class="muted">${lastMcpOverview ? "Хосты не найдены." : "Загрузка…"}</td></tr>`;
     }
     tbody.innerHTML = html;
-    const all = byId("mcp-hosts-all-btn");
-    if (all) all.addEventListener("click", () => { mcpShowAllHosts = true; renderMcpPane(); });
+    const other = byId("mcp-hosts-other-btn");
+    if (other) other.addEventListener("click", () => { mcpOtherHostsOpen = !mcpOtherHostsOpen; renderMcpPane(); });
     tbody.querySelectorAll("button[data-mcp-copy]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const host = hosts.find((h) => h.id === btn.dataset.mcpCopy);
@@ -5334,6 +5418,8 @@
   function setupMcpPane() {
     const refresh = byId("mcp-hosts-refresh-btn");
     if (refresh) refresh.addEventListener("click", () => refreshMcpSection(true));
+    const noteRestart = byId("mcp-note-restart-btn");
+    if (noteRestart) noteRestart.addEventListener("click", () => byId("mcp-restart-btn").click());
     const restart = byId("mcp-restart-btn");
     if (restart) restart.addEventListener("click", async () => {
       const msg = byId("mcp-action-msg");
@@ -5426,19 +5512,24 @@
 
     const checkFailed = "Проверка не удалась — нажмите «Проверить обновления».";
     setDetail("upd-mcp-detail",
-      view.stage ? view.detail : (rel.status === "error" && rel.detail ? checkFailed : ""),
-      view.stage ? view.hint : String(rel.detail || ""));
+      view.detail || (rel.status === "error" && rel.detail ? checkFailed : ""),
+      view.state === "staged_installer"
+        ? "Обновит MCP-сервер, диспетчер, скиллы и документацию. " +
+          `${INSTALL_CLOSE_APPS_NOTE} ${INSTALL_CLOSE_APPS_DETAILS}`
+        : view.detail ? view.hint : String(rel.detail || ""));
+    // красным -- только отказ; «скачивается» и «скачана и проверена» -- обычный текст
+    byId("upd-mcp-detail").className = view.detail && view.state !== "error" ? "upd-meta" : "upd-detail";
 
     // Вторая строка — «▸ Что нового в X · после установки перезапустите Claude
     // Desktop» — только при доступной версии (макет владельца): длинные абзацы
     // «скачивается заранее»/«установщик подмену не сделает» ушли из UI, их смысл
     // остаётся в title чипа/детали и в самом факте наличия кнопок.
     const sub = byId("upd-mcp-sub");
-    if (sub) sub.hidden = !hasNew;
+    if (sub) sub.hidden = view.state !== "staged_binary";
     const restartHint = byId("upd-mcp-restart-hint");
-    if (restartHint) restartHint.hidden = !hasNew || installerRequired;
+    if (restartHint) restartHint.hidden = view.state !== "staged_binary";
     const installerHint = byId("upd-mcp-installer-hint");
-    if (installerHint) installerHint.hidden = !installerRequired || !!pendingInstaller(status);
+    if (installerHint) installerHint.hidden = !installerRequired || !!view.detail;
 
     const install = byId("upd-install-btn");
     // Пока кнопка занята, её подпись держит setButtonBusy — перерисовка статуса
@@ -6066,7 +6157,11 @@
     updateCompanionActions(status);
     if (document.querySelector('.settings-pane[data-pane="mcp"].active')) renderMcpPane();
     maybeNotifyUpdates(status);
-    if (updatesDialogIsOpen()) applyUpdatesEditionView();
+    if (updatesDialogIsOpen()) {
+      applyUpdatesEditionView();
+      const checked = releasesBlock(status);
+      if (checked.status === "error" && checked.error_kind === "offline") scheduleOfflineRecheck();
+    }
     renderStagingProgress(status);
     scheduleHubPhaseRefresh(status);
 
@@ -6117,7 +6212,8 @@
     document.querySelectorAll("[data-companion-action]").forEach((btn) => {
       const action = btn.dataset.companionAction;
       const locked = updatesLocked();
-      const ok = allowed[action] === true && !companionBusy && !locked;
+      const pending = licensePending();
+      const ok = allowed[action] === true && !companionBusy && !locked && !pending;
       btn.disabled = !ok || (action === "apply_hub" && (hubSelfUpdateFailed || hubPhase !== ""));
       if (action === "apply_hub" && hubSelfUpdateFailed) {
         btn.title = "Самообновление не удалось — обновите установщиком" +
@@ -6128,6 +6224,8 @@
           : "Исход прошлого самообновления неизвестен — обновите установщиком";
       } else if (locked) {
         btn.title = `${updatesLockReason()} — действие недоступно`;
+      } else if (pending) {
+        btn.title = "Лицензия проверяется, подождите";
       } else if (companionBusy) {
         btn.title = "Дождитесь завершения текущего действия";
       } else if (!enabled) {
@@ -6215,11 +6313,79 @@
     }
     if (!stagingSeenRunning || companionBusy) return;
     stagingSeenRunning = false;
+    if (staging.error && staging.error.kind === "offline" && updatesDialogIsOpen()) {
+      scheduleOfflineRecheck();
+    }
+    if (staging.reason === "up_to_date") {
+      line.textContent = "Установлена актуальная версия — скачивать нечего";
+      return;
+    }
     const reason = stagingErrorText(staging.error);
     const label = version ? `версию${owner} ${version}` : `обновление${owner}`;
     line.textContent = reason
       ? `Не удалось скачать ${label}: ${reason}`
       : `Версия${owner} ${version || "обновления"} скачана и проверена`;
+  }
+
+  // Надпись «бэкенд недоступен» перепроверяется сама, пока окно открыто: связь вернулась --
+  // надпись уходит без нажатий. Пауза плюс ответ проверки укладываются в минуту.
+  const OFFLINE_RECHECK_MS = 20000;
+  let offlineRecheckTimer = null;
+  let offlineNoteShown = false;
+
+  function isOfflineError(e) {
+    return !!(e && e.data && e.data.kind === "offline");
+  }
+
+  function scheduleOfflineRecheck() {
+    offlineNoteShown = true;
+    if (offlineRecheckTimer) return;
+    offlineRecheckTimer = setTimeout(() => {
+      offlineRecheckTimer = null;
+      return offlineRecheck();
+    }, OFFLINE_RECHECK_MS);
+  }
+
+  function stopOfflineRecheck() {
+    clearTimeout(offlineRecheckTimer);
+    offlineRecheckTimer = null;
+    offlineNoteShown = false;
+  }
+
+  async function offlineRecheck() {
+    const errorEl = byId("updates-error");
+    if (!updatesDialogIsOpen()) {
+      stopOfflineRecheck();
+      errorEl.textContent = "";
+      return;
+    }
+    if (companionBusy || !licenseChannelOk()) {
+      scheduleOfflineRecheck();
+      return;
+    }
+    let data;
+    try {
+      data = await apiSend("POST", COMPANION_ACTION_PATHS.check_update, {});
+    } catch (e) {
+      if (!offlineNoteShown) return; // человек уже нажал другое действие
+      if (isOfflineError(e) || isNetworkError(e)) {
+        scheduleOfflineRecheck();
+        return;
+      }
+      stopOfflineRecheck();
+      setNote(errorEl, describeApiError(e));
+      return;
+    }
+    if (!offlineNoteShown) return;
+    stopOfflineRecheck();
+    errorEl.textContent = "";
+    const result = data.result || data;
+    if (result.reason !== "staging_in_progress") {
+      byId("updates-check-status").textContent = checkUpdateOutcomeText(data);
+    }
+    if (result.staging) stagingSeenRunning = true;
+    refreshPatternsStats();
+    if (data.status) renderCompanionStatus(data.status);
   }
 
   /** Итог «Проверить обновления» одной фразой: версия найдена / актуально. */
@@ -6239,6 +6405,7 @@
       if (!(await confirmPausedInstall(lastCompanionStatus, stagedVersion))) return;
     }
     const errorEl = byId("updates-error");
+    stopOfflineRecheck();
     errorEl.textContent = "";
     byId("updates-check-status").textContent = "";
     companionBusy = true;
@@ -6253,6 +6420,9 @@
         if (btn.id !== "upd-hub-installer-btn") toast("Установлена актуальная версия — скачивать нечего");
       } else if (data && ((data.result || data).reason === "staging_in_progress")) {
         toast("Скачивание уже идёт — дождитесь завершения");
+      } else if (data && ((data.result || data).reason === "staging_started")) {
+        // Файл качается в фоне: ход и исход покажет строка статуса.
+        toast("Скачивание началось");
       } else {
         toast(COMPANION_ACTION_DONE[action] || "Готово");
       }
@@ -6266,6 +6436,8 @@
         // Сверка индекса паттернов запущена каналом в фоне — перечитываем её статус.
         refreshPatternsStats();
       }
+      // исход скачивания, которое успело кончиться до первого опроса, тоже показываем
+      if (data && (data.result || data).staging) stagingSeenRunning = true;
       if (data && data.status) {
         companionBusy = false;
         clearButtonBusy(btn);
@@ -6273,6 +6445,7 @@
       }
     } catch (e) {
       setNote(errorEl, describeApiError(e));
+      if (isOfflineError(e)) scheduleOfflineRecheck();
     } finally {
       companionBusy = false;
       clearButtonBusy(btn);
@@ -6296,6 +6469,10 @@
   // установщиком» (PyPI для exe бессмысленна); pip без лицензии — self-version.
   function onUpdatesCheckClick(btn) {
     if (companionAvailable && licenseChannelOk()) return runCompanionAction("check_update", btn);
+    if (companionAvailable && licensePending()) {
+      toast("Лицензия проверяется — повторите через несколько секунд");
+      return undefined;
+    }
     if (updatesHubIsFrozen()) {
       toast("Канал издателя недоступен без действующей лицензии — обновите BPMkit установщиком");
       return undefined;
@@ -6923,6 +7100,12 @@
     } else {
       unavailable.hidden = true;
     }
+    const checking = byId("license-checking");
+    if (checking) {
+      const since = snapshot.checked_at ? ` от ${formatDate(snapshot.checked_at)}` : "";
+      checking.hidden = !snapshot.checking;
+      checking.textContent = `Проверяем лицензию… Показаны данные последней проверки${since}.`;
+    }
     if (unknown) return;
 
     byId("lic-licensee").textContent = snapshot.licensee || "—";
@@ -7313,6 +7496,8 @@
       ? "подключены"
       : lic.status
       ? `не подключены — лицензия ${(LICENSE_STATE_LABELS[lic.status] || [lic.status])[0]}`
+      : licensePending()
+      ? "лицензия проверяется"
       : "не подключены — нет лицензии";
     if (link) link.hidden = connected;
   }
@@ -7397,6 +7582,8 @@
   // Повтор проверки лицензии, пока CLI не отвечает: возврат в рабочий вид — сам,
   // без перезапуска диспетчера и без нажатий. Один отложенный вызов за раз.
   const LICENSE_RECHECK_MS = 30000;
+  // Пока диспетчер проверяет лицензию в фоне, итог забирается частым опросом.
+  const LICENSE_CHECKING_POLL_MS = 2000;
   let licenseRecheckTimer = null;
 
   async function refreshLicense() {
@@ -7406,8 +7593,11 @@
     }
     try {
       const data = await apiGet("/api/license");
-      applyLicense(data);
-      if (data && data.check_failed) {
+      // «checking» без прежней сводки применять нечего: экран остаётся в виде «проверяем».
+      if (data && data.status !== "checking") applyLicense(data);
+      if (data && data.checking) {
+        licenseRecheckTimer = setTimeout(refreshLicense, LICENSE_CHECKING_POLL_MS);
+      } else if (data && data.check_failed) {
         licenseRecheckTimer = setTimeout(refreshLicense, LICENSE_RECHECK_MS);
       }
     } catch (e) {
