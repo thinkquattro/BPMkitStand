@@ -142,7 +142,8 @@ _DETAIL_LIMIT = 300
 _PROBE_DETAIL_LIMIT = 1000
 
 #: Признак «этот CLI не знает подкоманды/флага» в stderr argparse: старый MCP.
-_ARGPARSE_UNKNOWN_MARKERS = ("invalid choice", "unrecognized arguments")
+#: «one of the arguments» -- прежняя группа взаимоисключающих флагов не знает нового.
+_ARGPARSE_UNKNOWN_MARKERS = ("invalid choice", "unrecognized arguments", "one of the arguments")
 
 # Резолв CLI (имена бинаря, подпути, фолбэк на запуск из исходников, переменная
 # окружения) — общий хелпер `standkit.cli_resolve`, тот же, что у
@@ -430,7 +431,7 @@ def _failed_snapshot(exc: "LicenseCliError", cli: list, source: Optional[str]) -
     «лицензия не активирована».
     """
     reason = exc.detail or exc.error
-    good = _load_good()
+    good = None if _good_suspect else _load_good()
     if good is not None:
         snap = dict(good)
         snap.update({"ok": True, "edition": EDITION_COMPANION, "stale": True,
@@ -584,11 +585,12 @@ def license_snapshot(settings, *, run: Optional[Callable] = None,
     Иначе CLI работает в фоне, а сразу отдаётся последняя удачная сводка с `checking`
     (`checked_at` — когда она получена); её нет — `status: "checking"`: состояние ещё
     неизвестно, это не «лицензии нет». Страница опрашивает снова и забирает итог,
-    в том числе отказ. После смены ключа прежняя сводка не показывается: ждём CLI.
+    в том числе отказ. После смены ключа прежняя сводка не показывается: до первой новой --
+    `status: "checking"` с `key_changed`.
     """
     cli, source = _resolve_cli(settings)
-    good = _load_good()
-    if not cli or (_good_suspect and good is not None):
+    good = None if _good_suspect else _load_good()
+    if not cli:
         return license_info(settings, run=run)
     key = tuple(cli) + LICENSE_INFO_TAIL
     hot = _cache_get(key) or _cache_get(("fail",) + key)
@@ -614,6 +616,8 @@ def license_snapshot(settings, *, run: Optional[Callable] = None,
                  "cli": _cli_display(cli), "cli_source": source})
     if good is not None:
         snap["stale"] = True
+    elif _good_suspect:
+        snap["key_changed"] = True
     return snap
 
 
@@ -793,14 +797,14 @@ def license_store_token(settings, token: str, *, run: Optional[Callable] = None,
     path = _write_key_file(text)
     try:
         payload = _store_from_path(settings, path, run=run)
-    except LicenseCliError:
+    except LicenseCliError as exc:
         # Отказ (особенно таймаут CLI) не значит «ключ не записан»: сводка прежнего ключа
         # из кэша здесь была бы ложью — следующее чтение обязано спросить CLI заново.
-        invalidate_cache()
+        invalidate_cache(key_changed=exc.transient)
         raise
     finally:
         _unlink_quietly(path)
-    invalidate_cache()
+    invalidate_cache(key_changed=True)
     reset_net_probe()
     summary = payload.get("summary")
     if isinstance(summary, dict):
@@ -908,7 +912,7 @@ def license_deactivate(settings, *, run: Optional[Callable] = None) -> dict:
     payload = _run_json(settings, LICENSE_DEACTIVATE_TAIL, run=run,
                         timeout=_CLI_WRITE_TIMEOUT_S,
                         failure="CLI BPMkit не выполнил снятие активации")
-    invalidate_cache()
+    invalidate_cache(key_changed=True)
     _forget_good()
     return payload
 
@@ -925,14 +929,16 @@ def _unlink_quietly(path: Path) -> None:
 # ------------------------------------------------------------------------------------
 # Кэш
 # ------------------------------------------------------------------------------------
-def invalidate_cache() -> None:
-    """Сбросить кэш сводки. Зовётся после КАЖДОЙ мутации лицензии. Файл статуса MCP тоже
+def invalidate_cache(*, key_changed: bool = False) -> None:
+    """Сбросить кэш сводки. `key_changed` — ключ записан, снят или исход записи неизвестен:
+    прежняя удачная сводка больше не показывается. Зовётся после КАЖДОЙ мутации лицензии. Файл статуса MCP тоже
     удаляется: иначе до конца его срока годности показался бы статус прежнего ключа."""
     global _good_suspect, _generation
     with _cache_lock:
         _cache.clear()
         _generation += 1
-    _good_suspect = True
+    if key_changed:
+        _good_suspect = True
     with _checks_lock:
         _checks.clear()
     _unlink_quietly(status_file_path())

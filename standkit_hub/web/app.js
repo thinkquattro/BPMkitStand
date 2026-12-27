@@ -3700,6 +3700,14 @@
     return lastLicense === null;
   }
 
+  /** Почему о лицензии ещё нельзя судить (или ""): проверка идёт либо не удалась, а прежней
+   * удачной сводки нет. Это не «лицензии нет». */
+  function licenseUnknownText() {
+    if (licensePending()) return "Лицензия проверяется";
+    return lastLicense.check_failed && lastLicense.status === "unavailable"
+      ? "Не удалось проверить лицензию" : "";
+  }
+
   function licenseChannelOk() {
     const lic = lastLicense || {};
     return lic.edition === "companion" && LICENSE_CHANNEL_STATUSES.indexOf(lic.status) >= 0;
@@ -3948,11 +3956,17 @@
     const paid = !!companionAvailable && licenseChannelOk();
     // заблокированный вид — те же 4 канала (только чтение) + причина.
     const locked = !paid && updatesLocked();
-    // третий вид: лицензия проверяется -- те же каналы без замка, кнопки ждут сводку.
-    const pending = !!companionAvailable && licensePending();
+    // третий вид: о лицензии ещё нельзя судить -- те же каналы без замка, кнопки ждут сводку.
+    const unknown = companionAvailable ? licenseUnknownText() : "";
+    const pending = !!unknown;
     const showChannels = paid || locked || pending;
     const checkingNote = byId("upd-license-checking");
-    if (checkingNote) checkingNote.hidden = !pending;
+    if (checkingNote) {
+      checkingNote.hidden = !pending;
+      checkingNote.textContent = licensePending()
+        ? `${unknown}, кнопки станут доступны после проверки.`
+        : `${unknown}. Это не значит, что её нет: проверка повторится сама, кнопки станут доступны после неё.`;
+    }
     const paidRows = byId("upd-paid-rows");
     const freeRows = byId("upd-free-rows");
     if (paidRows) paidRows.hidden = !showChannels;
@@ -5275,7 +5289,8 @@
     }
     const licLabel = lic.status ? (LICENSE_STATE_LABELS[lic.status] || [lic.status])[0] : "";
     const licOk = LICENSE_CHANNEL_STATUSES.indexOf(lic.status) >= 0;
-    setMcpCard("mcp-license", licLabel || (licensePending() ? "проверяется…" : "нет лицензии"), licOk ? "is-ok" : "is-muted",
+    const licUnknown = licensePending() ? "проверяется…" : licenseUnknownText() && "не удалось проверить";
+    setMcpCard("mcp-license", licUnknown || licLabel || "нет лицензии", licOk ? "is-ok" : "is-muted",
       [lic.tier_label || lic.tier, lic.licensee].filter(Boolean).join(", "));
 
     const note = byId("mcp-state-note");
@@ -6212,7 +6227,7 @@
     document.querySelectorAll("[data-companion-action]").forEach((btn) => {
       const action = btn.dataset.companionAction;
       const locked = updatesLocked();
-      const pending = licensePending();
+      const pending = licenseUnknownText();
       const ok = allowed[action] === true && !companionBusy && !locked && !pending;
       btn.disabled = !ok || (action === "apply_hub" && (hubSelfUpdateFailed || hubPhase !== ""));
       if (action === "apply_hub" && hubSelfUpdateFailed) {
@@ -6225,7 +6240,7 @@
       } else if (locked) {
         btn.title = `${updatesLockReason()} — действие недоступно`;
       } else if (pending) {
-        btn.title = "Лицензия проверяется, подождите";
+        btn.title = `${pending}, подождите`;
       } else if (companionBusy) {
         btn.title = "Дождитесь завершения текущего действия";
       } else if (!enabled) {
@@ -6469,8 +6484,8 @@
   // установщиком» (PyPI для exe бессмысленна); pip без лицензии — self-version.
   function onUpdatesCheckClick(btn) {
     if (companionAvailable && licenseChannelOk()) return runCompanionAction("check_update", btn);
-    if (companionAvailable && licensePending()) {
-      toast("Лицензия проверяется — повторите через несколько секунд");
+    if (companionAvailable && licenseUnknownText()) {
+      toast(`${licenseUnknownText()} — повторите немного позже`);
       return undefined;
     }
     if (updatesHubIsFrozen()) {
@@ -7494,10 +7509,10 @@
       LICENSE_CHANNEL_STATUSES.indexOf(lic.status) >= 0;
     el.textContent = connected
       ? "подключены"
+      : licenseUnknownText()
+      ? licenseUnknownText().toLowerCase()
       : lic.status
       ? `не подключены — лицензия ${(LICENSE_STATE_LABELS[lic.status] || [lic.status])[0]}`
-      : licensePending()
-      ? "лицензия проверяется"
       : "не подключены — нет лицензии";
     if (link) link.hidden = connected;
   }
@@ -7586,20 +7601,42 @@
   const LICENSE_CHECKING_POLL_MS = 2000;
   let licenseRecheckTimer = null;
 
-  async function refreshLicense() {
-    if (licenseRecheckTimer) {
-      clearTimeout(licenseRecheckTimer);
-      licenseRecheckTimer = null;
+  /** Ключ сменили, новой сводки ещё нет: прежние данные убираются, экран -- «проверяем». */
+  function renderLicenseChecking() {
+    lastLicense = null;
+    ["license-active", "license-free", "license-unavailable"].forEach((id) => {
+      byId(id).hidden = true;
+    });
+    byId("license-checking").hidden = false;
+    byId("license-checking").textContent = "Проверяем лицензию…";
+    byId("sl-license").className = "";
+    byId("sl-license").textContent = "лицензия проверяется…";
+    renderLicenseBanners({});
+    if (updatesDialogIsOpen()) applyUpdatesEditionView();
+    renderAboutUpdates();
+    renderMcpPane();
+  }
+
+  /** Сводка с хаба на экран; пока она не окончательная -- следующий опрос. */
+  function takeLicense(data) {
+    clearTimeout(licenseRecheckTimer);
+    licenseRecheckTimer = null;
+    if (!data) return;
+    // «checking» без прежней сводки применять нечего: экран остаётся в виде «проверяем».
+    if (data.status !== "checking") applyLicense(data);
+    else if (data.key_changed) renderLicenseChecking();
+    if (data.checking) {
+      licenseRecheckTimer = setTimeout(refreshLicense, LICENSE_CHECKING_POLL_MS);
+    } else if (data.check_failed) {
+      licenseRecheckTimer = setTimeout(refreshLicense, LICENSE_RECHECK_MS);
     }
+  }
+
+  async function refreshLicense() {
+    clearTimeout(licenseRecheckTimer);
+    licenseRecheckTimer = null;
     try {
-      const data = await apiGet("/api/license");
-      // «checking» без прежней сводки применять нечего: экран остаётся в виде «проверяем».
-      if (data && data.status !== "checking") applyLicense(data);
-      if (data && data.checking) {
-        licenseRecheckTimer = setTimeout(refreshLicense, LICENSE_CHECKING_POLL_MS);
-      } else if (data && data.check_failed) {
-        licenseRecheckTimer = setTimeout(refreshLicense, LICENSE_RECHECK_MS);
-      }
+      takeLicense(await apiGet("/api/license"));
     } catch (e) {
       byId("license-error").textContent = describeApiError(e);
       licenseRecheckTimer = setTimeout(refreshLicense, LICENSE_RECHECK_MS);
@@ -7608,7 +7645,7 @@
 
   /** Ответ мутации лицензии имеет ту же форму, что GET, — применяем как снимок. */
   function applyLicenseMutation(data) {
-    applyLicense(data);
+    takeLicense(data);
     refreshCompanionStatus({ quiet: true });
     pollLicenseActivation(data);
   }
@@ -7633,10 +7670,10 @@
       }
       try {
         const fresh = await apiGet("/api/license");
-        applyLicense(fresh);
+        takeLicense(fresh);
         const freshJob = fresh && fresh.activation_job;
-        if (freshJob && freshJob.state === "running") {
-          pollLicenseActivation(fresh);
+        if (fresh && (fresh.checking || (freshJob && freshJob.state === "running"))) {
+          pollLicenseActivation({ activation_job: { state: "running" } });
         } else {
           licenseActPollStarted = 0;
           if (licenseRetryNotify) {
@@ -7720,8 +7757,13 @@
     const unclear = !e || !e.status || e.status >= 500 || !!(e.data && e.data.transient);
     if (!unclear) return;
     try {
-      const fresh = await apiGet("/api/license");
-      applyLicense(fresh);
+      let fresh = await apiGet("/api/license");
+      takeLicense(fresh);
+      while (fresh && fresh.checking) {
+        await new Promise((resolve) => setTimeout(resolve, LICENSE_CHECKING_POLL_MS));
+        fresh = await apiGet("/api/license");
+        takeLicense(fresh);
+      }
       const known = LICENSE_UNKNOWN_STATUSES.indexOf(fresh && fresh.status) < 0;
       if (known && fresh.licensee) {
         byId("license-error").textContent += ` Сейчас на экране — фактическое состояние ` +

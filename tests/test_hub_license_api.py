@@ -941,8 +941,8 @@ def test_fast_snapshot_does_not_wait_for_cold_cli(cli_path, known):
 
 
 def test_fast_snapshot_after_key_change_never_shows_previous_key(cli_path):
-    """После записи/снятия ключа прежняя сводка не показывается, а ответ CLI, начатого до
-    смены ключа, в кэш не попадает."""
+    """После смены ключа экран сразу пишет «проверяется», прежняя сводка не показывается даже
+    при отказе CLI, а ответ CLI, начатого до смены ключа, в кэш не попадает."""
     import threading
 
     settings = _settings(cli_path)
@@ -956,10 +956,17 @@ def test_fast_snapshot_after_key_change_never_shows_previous_key(cli_path):
 
     assert license_api.license_snapshot(settings, run=stale_run, wait=0.05)["checking"] is True
     assert started.wait(5)
-    license_api.invalidate_cache()
+    license_api.invalidate_cache(key_changed=True)
+    new_gate = threading.Event()
+    snap = license_api.license_snapshot(
+        settings, run=lambda argv: (new_gate.wait(10), (2, "", "сбой"))[1], wait=0.05)
+    assert snap["status"] == "checking" and snap["key_changed"] is True and "licensee" not in snap
+    new_gate.set()
     gate.set()
+    failed = license_api.license_snapshot(settings, run=None, wait=5)
+    assert failed["status"] == "unavailable" and failed["check_failed"] is True
     fresh = dict(INFO_OK, licensee="Новый ключ")
-    snap = license_api.license_snapshot(settings, run=_Runs((0, json.dumps(fresh), "")), wait=0.05)
+    snap = license_api.license_snapshot(settings, run=_Runs((0, json.dumps(fresh), "")), wait=5)
     assert snap["licensee"] == "Новый ключ" and "checking" not in snap
 
 
@@ -978,11 +985,13 @@ def test_page_polls_while_license_is_being_checked(tmp_path):
         "const LICENSE_RECHECK_MS = 30000, LICENSE_CHECKING_POLL_MS = 2000;",
         "const setTimeout = (f, ms) => { waits.push(ms); return 1; }, clearTimeout = () => {};",
         "const applyLicense = (s) => { applied.push(s.status); lastLicense = s; };",
+        "const renderLicenseChecking = () => applied.push('reset');",
         "const byId = () => ({}), describeApiError = String;",
         "let reply = null; const apiGet = async () => reply;",
-        _extract_function(js, "refreshLicense"),
+        _extract_function(js, "takeLicense"), _extract_function(js, "refreshLicense"),
         "(async () => { for (const r of [{status: 'checking', checking: true},",
-        "  {status: 'valid', checking: true}, {status: 'valid'}, {status: 'unavailable', check_failed: true}])",
+        "  {status: 'valid', checking: true}, {status: 'valid'}, {status: 'unavailable', check_failed: true},",
+        "  {status: 'checking', checking: true, key_changed: true}])",
         "  { reply = r; await refreshLicense(); }",
         "  console.log(JSON.stringify({applied, waits})); })();"])
     path = tmp_path / "poll.js"
@@ -990,5 +999,5 @@ def test_page_polls_while_license_is_being_checked(tmp_path):
     proc = subprocess.run([shutil.which("node"), str(path)], capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=30)
     assert proc.returncode == 0, proc.stderr
-    assert json.loads(proc.stdout) == {"applied": ["valid", "valid", "unavailable"],
-                                       "waits": [2000, 2000, 30000]}
+    assert json.loads(proc.stdout) == {"applied": ["valid", "valid", "unavailable", "reset"],
+                                       "waits": [2000, 2000, 30000, 2000]}

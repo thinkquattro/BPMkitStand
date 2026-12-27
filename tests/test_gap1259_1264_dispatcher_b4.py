@@ -168,7 +168,7 @@ class TestLicenseUiTexts:
         js = _read_js()
         apply = _extract_function(js, "applyLicense")
         assert "snapshot.check_failed" in apply and "lastLicense" in apply
-        refresh = _extract_function(js, "refreshLicense")
+        refresh = _extract_function(js, "takeLicense")
         assert "LICENSE_RECHECK_MS" in refresh and "data.check_failed" in refresh
 
 

@@ -202,9 +202,11 @@ def _license_last_good_is_per_test():
 
     _la._forget_good()
     _la.invalidate_cache()
+    _la._good_suspect = False
     yield
     _la._forget_good()
     _la.invalidate_cache()
+    _la._good_suspect = False
 
 
 @pytest.fixture(autouse=True)
