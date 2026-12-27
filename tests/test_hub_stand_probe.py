@@ -776,6 +776,12 @@ def test_server_probe_reports_token_stand_and_version(answer, want):
                for argv, token in calls)
     assert "bpk_d_secret" not in json.dumps(rows)
 
+    # сохранённый токен и старый CLI: argparse жалуется на свою группу флагов
+    old = server_probe.checks(["BPMkit.exe"], "https://srv.example", "prod", ref="r:s:server",
+                              run=lambda argv, token: (2, "", "server-connect: error: one of the "
+                                                       "arguments --token-stdin --token-file is required"))
+    assert [r["status"] for r in old] == ["skip"] and "обновите" in old[0]["message"]
+
 
 def test_test_button_of_server_stand_passes_token_and_ref(tmp_path, monkeypatch):
     """Маршрут «Тест»: токен формы главнее хранилища, без BPMkit -- skip, а не успех."""

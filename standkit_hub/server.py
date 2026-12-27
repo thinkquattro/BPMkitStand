@@ -3568,11 +3568,9 @@ def make_handler(
             """Секция ``companion`` свежего конфига — источник пути к CLI BPMkit."""
             return _load_config(config_path).companion
 
-        def _license_snapshot(self, *, wait_cli: bool = True) -> dict:
-            """``wait_cli=False`` -- экран: холодный CLI проверяет в фоне (поле ``checking``);
-            ответ на смену ключа ждёт точную сводку."""
-            read = license_api.license_info if wait_cli else license_api.license_snapshot
-            snapshot = read(self._license_settings())
+        def _license_snapshot(self) -> dict:
+            """Сводка для экрана: холодный CLI проверяет в фоне (поле ``checking``)."""
+            snapshot = license_api.license_snapshot(self._license_settings())
             # последний результат пробы связи этого процесса хаба —
             # баннер «не может подтвердить лицензию» показывает его и после
             # перезагрузки вкладки. В кэш сводки не попадает (живёт своим сроком).
@@ -3601,7 +3599,7 @@ def make_handler(
 
         def _api_license_get(self) -> None:
             """Сводка лицензии. Конверт не запрашивается и наружу не уходит."""
-            self._send_json(200, self._license_snapshot(wait_cli=False))
+            self._send_json(200, self._license_snapshot())
 
         def _api_license_put(self) -> None:
             """Новый ключ текстом. В ответе — СВЕЖИЙ снимок, а не эхо запроса.

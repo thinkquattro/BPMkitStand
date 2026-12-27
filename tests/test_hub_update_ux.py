@@ -301,7 +301,7 @@ def test_updates_window_shows_failure_and_disables_install_via_node(tmp_path):
         "hubBlock", "hubIsFrozen", "hubVersionLabel", "setChip", "setDetail", "parseVersion",
         "compareVersions", "isNewerVersion", "hubSelfUpdateWaiting", "hubSelfUpdatePhase",
         "renderHubRow", "updateCompanionActions"))
-    functions = "const licensePending = () => false;\n" + functions
+    functions = "const licenseUnknownText = () => \"\";\n" + functions
     hub = {"frozen": True, "current": "0.12.38", "known_latest": "0.12.39",
            "staged": {"version": "0.12.39"}, "update_available": True, "status": "ok"}
     failed = dict(hub, self_update_outcome={"rc": 2, "reason": "нет прав"},

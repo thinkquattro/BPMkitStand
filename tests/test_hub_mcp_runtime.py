@@ -156,7 +156,7 @@ def _run_pane(tmp_path, scenario: str) -> dict:
         pytest.skip("node недоступен в этой среде")
     js = _APP_JS.read_text(encoding="utf-8")
     names = ("releasesBlock", "parseVersion", "compareVersions", "pluralRu", "inHosts",
-             "mcpRuntimeView", "staleHosts", "licensePending", "mcpRuntimeFromProcesses", "currentMcpRuntime", "mcpChipModel",
+             "mcpRuntimeView", "staleHosts", "licensePending", "licenseUnknownText", "mcpRuntimeFromProcesses", "currentMcpRuntime", "mcpChipModel",
              "renderMcpChip", "setMcpCard", "renderMcpPane", "refreshMcpOverview",
              "refreshMcpSection", "refreshCompanionStatus", "setupMcpPane", "selectSettingsPane")
     seq = re.findall(r"^  let (?:mcpDataSeq|companionStatusSeq|mcpOverviewSeq) = 0;$", js, re.M)

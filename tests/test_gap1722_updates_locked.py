@@ -92,7 +92,7 @@ def test_window_has_checking_view_until_license_is_known(tmp_path):
     if NODE is None:
         pytest.skip("node недоступен в этой среде")
     js = _read_js()
-    names = ("licensePending", "licenseChannelOk", "updatesLockReason", "updatesLocked",
+    names = ("licensePending", "licenseUnknownText", "licenseChannelOk", "updatesLockReason", "updatesLocked",
              "applyUpdatesEditionView", "updateCompanionActions", "onUpdatesCheckClick")
     script = "\n".join([
         'const LICENSE_CHANNEL_STATUSES = ["valid", "expiring"];',
@@ -117,6 +117,8 @@ def test_window_has_checking_view_until_license_is_known(tmp_path):
         "const out = {pending: view()};",
         "lastLicense = {edition: 'companion', status: 'valid'}; out.valid = view();",
         "lastLicense = {edition: 'companion', status: 'expired'}; out.expired = view().slice(0, 5);",
+        "lastLicense = {edition: 'free', status: 'unavailable', check_failed: true}; out.failed = view();",
+        "out.failedText = byId('upd-license-checking').textContent;",
         "lastLicense = {edition: 'free', status: 'unavailable'}; out.free = view().slice(0, 4);",
         "lastLicense = null; companionAvailable = false; out.noChannel = view().slice(0, 4);",
         "console.log(JSON.stringify(out));"])
@@ -128,6 +130,9 @@ def test_window_has_checking_view_until_license_is_known(tmp_path):
     out = json.loads(proc.stdout)
     assert out["pending"][:5] == [True, False, False, True, True]
     assert len(out["pending"][5]) == 1 and "проверяется" in out["pending"][5][0]
+    # CLI отказал, удачной сводки не было: не «нет лицензии», а «не удалось проверить»
+    assert out["failed"][:5] == [True, False, False, True, True]
+    assert "Не удалось проверить" in out["failed"][5][0] and "Не удалось проверить" in out["failedText"]
     assert out["valid"] == [True, False, False, False, False, ["check"]]
     assert out["expired"] == [True, False, True, False, True]
     assert out["free"] == [False, True, False, False]
