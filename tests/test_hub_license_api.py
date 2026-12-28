@@ -914,7 +914,7 @@ def test_store_falls_back_for_mcp_without_no_activate(cli_path, tmp_path, monkey
 
 
 def test_background_activation_result_is_the_server_answer(cli_path, tmp_path, monkeypatch):
-    """GAP-1863: при продлении `activation_state=active` перенесён с прежнего ключа ещё до
+    """При продлении `activation_state=active` перенесён с прежнего ключа ещё до
     сверки. Итог фоновой попытки -- ответ сервера (`refresh_ok`), у MCP без этого поля --
     учёт неудачных попыток; итог прежнего ключа к новому не относится."""
     monkeypatch.setattr(license_api, "bpmkit_config_dir", lambda: tmp_path / "cfg")
@@ -995,7 +995,7 @@ def test_fast_snapshot_after_key_change_never_shows_previous_key(cli_path, tmp_p
     gate.set()
     failed = license_api.license_snapshot(settings, run=None, wait=5)
     assert failed["status"] == "unavailable" and failed["check_failed"] is True
-    assert failed["key_changed"] is True  # GAP-2420: быстрый отказ тоже говорит о смене ключа
+    assert failed["key_changed"] is True  # быстрый отказ тоже говорит о смене ключа
     # exe на время обновления нет на диске: прежний ключ тоже не показывается
     with monkeypatch.context() as m:
         m.setattr(license_api, "_candidate_roots", lambda extra_roots=None: [tmp_path / "empty"])
@@ -1046,7 +1046,7 @@ def test_page_polls_while_license_is_being_checked(tmp_path):
     proc = subprocess.run([shutil.which("node"), str(path)], capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=30)
     assert proc.returncode == 0, proc.stderr
-    # отказ без смены ключа держит рабочий вид, после смены ключа (GAP-2420) -- нет
+    # отказ без смены ключа держит рабочий вид, после смены ключа -- нет
     assert json.loads(proc.stdout) == {
         "applied": ["valid", "valid", "valid", "unavailable", "reset"],
         "waits": [2000, 2000, 30000, 30000, 2000]}
@@ -1055,7 +1055,7 @@ def test_page_polls_while_license_is_being_checked(tmp_path):
 @pytest.mark.skipif(__import__("shutil").which("node") is None,
                     reason="node недоступен в этой среде")
 def test_page_reports_activation_by_server_answer(tmp_path):
-    """GAP-1863: «подтверждена сервером» -- только по итогу фоновой попытки; активация,
+    """«Подтверждена сервером» -- только по итогу фоновой попытки; активация,
     перенесённая с прежнего ключа, подтверждением не считается ни в тосте, ни в строке."""
     import shutil
     import subprocess
