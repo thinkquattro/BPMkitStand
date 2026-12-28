@@ -6983,7 +6983,13 @@
    * revoked — красным, с понятным действием. Старый MCP без ``activation_state`` —
    * фолбэк по ``activated``: без прежнего «у издателя» (у клиента это читалось
    * как «издатель не активировал», а значило лишь «онлайн-подтверждения нет»).
-   * Возвращает ``{key, text, cls}``: подпись поля, значение и класс цвета.
+   *
+   * ``active`` само по себе не значит «сервер подтвердил»: при продлении активация
+   * перенесена с прежнего ключа. Поэтому идущая фоновая попытка (``activation_job``)
+   * показывается всегда, а её неудача — отдельной фразой, пока MCP не сообщит о более
+   * поздней удачной. Лицензия без онлайн-активации (``activation_exempt``) — как есть.
+   * Возвращает ``{key, text, cls, unconfirmed}``: подпись поля, значение, класс цвета и
+   * «активация действует, но сервер её в последней попытке не подтвердил».
    */
   function licenseActivationView(snapshot) {
     const snap = snapshot || {};
@@ -7000,11 +7006,24 @@
     ].filter(Boolean).join(" · ");
 
     const job = snap.activation_job || null;
-    if (job && job.state === "running" && snap.activation_state !== "active") {
+    if (job && job.state === "running" && !snap.activation_exempt) {
       return { key: "Активация", text: "проверяется сервером активации…", cls: "lic-warn" };
     }
+    const confirmedLater = !!job && Number(snap.activation_attempts_failed) === 0 &&
+      Date.parse(snap.activation_last_attempt_at) >= Date.parse(job.started_at);
+    const unconfirmed = !!job && job.ok === false && !snap.activation_exempt && !confirmedLater;
     switch (snap.activation_state) {
       case "active":
+        if (unconfirmed) {
+          const why = friendly || String(job.error || "").trim() || err;
+          return {
+            key: "Активация",
+            text: "действует, но сервер активации её пока не подтвердил" +
+              (why ? `. Последняя ошибка: ${why}` : ""),
+            cls: "lic-warn",
+            unconfirmed: true,
+          };
+        }
         return { key: "Активирована на", text: here(), cls: "" };
       case "pending":
         return {
@@ -7346,12 +7365,11 @@
   function finishLicenseRetry(fresh) {
     if (!licenseRetryNotify) return;
     licenseRetryNotify = false;
-    if (fresh && (fresh.activation_state === "active" ||
-        (fresh.activated && !fresh.activation_state))) {
+    const job = (fresh && fresh.activation_job) || {};
+    if (job.ok === true) {
       toast("Активация подтверждена сервером.");
       return;
     }
-    const job = (fresh && fresh.activation_job) || {};
     const why = String((fresh && fresh.activation_last_error_message_ru) || job.error || "").trim();
     toast(why ? `Активация не подтверждена: ${why}` : "Активация пока не подтверждена сервером.");
     // после неудачной активации — проба, её класс уйдёт в баннер.
@@ -7403,7 +7421,8 @@
     if (retry) {
       const st = snapshot.activation_state;
       retry.hidden = !(LICENSE_CHANNEL_STATUSES.indexOf(snapshot.status) >= 0 &&
-        (st === "pending" || st === "overdue" || !!snapshot.activation_notice_level));
+        (st === "pending" || st === "overdue" || !!snapshot.activation_notice_level ||
+          !!licenseActivationView(snapshot).unconfirmed));
     }
     renderNetProbe();
   }
@@ -7623,6 +7642,8 @@
     licenseRecheckTimer = null;
     if (!data) return;
     // «checking» без прежней сводки применять нечего: экран остаётся в виде «проверяем».
+    // Прежняя сводка относится к прежнему ключу: отказ проверки её на экране не держит.
+    if (data.key_changed) lastLicense = null;
     if (data.status !== "checking") applyLicense(data);
     else if (data.key_changed) renderLicenseChecking();
     if (data.checking) {
@@ -7678,7 +7699,7 @@
           licenseActPollStarted = 0;
           if (licenseRetryNotify) {
             finishLicenseRetry(fresh);
-          } else if (fresh && fresh.activation_state === "active") {
+          } else if (freshJob && freshJob.ok === true) {
             toast("Активация подтверждена сервером");
           }
         }
@@ -7704,6 +7725,8 @@
     if (shadow.warning) text += `. Внимание: ${shadow.warning}`;
     if (online.skipped && data.activation_state !== "active") {
       text += ". Активация выполняется в фоне — статус обновится сам";
+    } else if (online.skipped && !data.activation_exempt) {
+      text += ". Сервер активации проверяет ключ в фоне — статус обновится сам";
     } else if (online.ok === false && data.activation_state !== "active") {
       text += ". Сервер активации пока не подтвердил установку — попытки продолжатся";
     }

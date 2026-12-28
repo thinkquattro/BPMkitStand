@@ -422,7 +422,7 @@ def _forget_good() -> None:
         pass
 
 
-def _failed_snapshot(exc: "LicenseCliError", cli: list, source: Optional[str]) -> dict:
+def _failed_snapshot(exc: "LicenseCliError", cli: Optional[list], source: Optional[str]) -> dict:
     """Ответ при отказе CLI. Состояние лицензии НЕИЗВЕСТНО — это не «не активирована».
 
     Была удачная сводка — отдаём её же с `check_failed`/`stale` и причиной (экран
@@ -441,6 +441,9 @@ def _failed_snapshot(exc: "LicenseCliError", cli: list, source: Optional[str]) -
     snap = _free_snapshot(reason, cli=cli, cli_source=source)
     snap["check_failed"] = True
     snap["check_error"] = _clip(reason)
+    if _good_suspect:
+        # Страница помнит сводку прежнего ключа и при обычном отказе держит её на экране.
+        snap["key_changed"] = True
     return snap
 
 
@@ -489,6 +492,9 @@ def license_info(settings, *, run: Optional[Callable] = None,
     cli, source = _resolve_cli(settings)
     if not cli:
         detail = describe_search_targets(_candidate_roots())
+        if _good_suspect:
+            # Ключ сменили, а exe на месте нет (идёт обновление): состояние неизвестно.
+            return _failed_snapshot(LicenseCliError(detail), None, None)
         # лицензия уже сохранялась (есть последняя удачная сводка) — CLI «не
         # найден» не делает её «свободной редакцией»: отдаём её же как companion/stale.
         good = _load_good()
@@ -586,7 +592,7 @@ def license_snapshot(settings, *, run: Optional[Callable] = None,
     (`checked_at` — когда она получена); её нет — `status: "checking"`: состояние ещё
     неизвестно, это не «лицензии нет». Страница опрашивает снова и забирает итог,
     в том числе отказ. После смены ключа прежняя сводка не показывается: до первой новой --
-    `status: "checking"` с `key_changed`.
+    `status: "checking"` с `key_changed`, а отказ проверки -- `unavailable` с `key_changed`.
     """
     cli, source = _resolve_cli(settings)
     good = None if _good_suspect else _load_good()
@@ -817,6 +823,10 @@ def license_store_token(settings, token: str, *, run: Optional[Callable] = None,
     online = payload.get("online_activation")
     if background and isinstance(online, dict) and online.get("skipped"):
         start_background_activation(settings, run=run, rerun_if_running=True)
+    else:
+        with _activation_lock:
+            if _activation_job.get("state") != "running":
+                _activation_job.clear()  # итог попытки относится к прежнему ключу
     return payload
 
 
@@ -831,11 +841,26 @@ def activation_job() -> Optional[dict]:
     """Состояние фоновой активации этого процесса хаба (копия) или `None`.
 
     `state`: `running` | `done` | `failed`; `started_at`/`finished_at` (ISO UTC);
-    `ok` — сервер подтвердил установку; `error` — текст отказа CLI (сеть сюда не
-    попадает: итог сетевой попытки — в полях `activation_*` самой сводки).
+    `ok` — сервер подтвердил установку В ЭТОЙ попытке (`_server_confirmed`); `error` —
+    отказ CLI или истёкшее ожидание сервера (причина сетевого отказа — в полях
+    `activation_*` самой сводки).
     """
     with _activation_lock:
         return dict(_activation_job) if _activation_job else None
+
+
+def _server_confirmed(snapshot: dict) -> bool:
+    """Подтвердил ли сервер активацию в попытке, которая дала эту сводку.
+
+    Одного `activation_state == "active"` мало: при продлении активация перенесена с
+    прежнего ключа, и состояние «активна» стоит ещё до обращения к серверу. Ответ
+    сервера — `refresh_ok`; MCP без этого поля — учёт неудачных попыток.
+    """
+    if snapshot.get("activation_state") != "active":
+        return False
+    if "refresh_ok" in snapshot:
+        return snapshot["refresh_ok"] is True
+    return not snapshot.get("activation_attempts_failed")
 
 
 def start_background_activation(settings, *, run: Optional[Callable] = None,
@@ -863,8 +888,9 @@ def start_background_activation(settings, *, run: Optional[Callable] = None,
             result = {"state": "failed", "ok": False, "error": ""}
             try:
                 snapshot = license_refresh(settings, run=run)
-                result = {"state": "done",
-                          "ok": snapshot.get("activation_state") == "active", "error": ""}
+                result = {"state": "done", "ok": _server_confirmed(snapshot),
+                          "error": ("Сервер активации не ответил за отведённое время"
+                                    if snapshot.get("refresh_timeout") else "")}
             except LicenseCliError as exc:
                 result["error"] = ": ".join(x for x in (exc.error, exc.detail) if x)
             except Exception as exc:  # noqa: BLE001 — поток не вправе умереть молча

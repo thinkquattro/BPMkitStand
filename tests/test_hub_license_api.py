@@ -72,9 +72,11 @@ def _clean_cache():
     """Кэш модульный — соседние тесты не имеют права видеть чужую сводку."""
     license_api.invalidate_cache()
     license_api._activation_job.clear()
+    license_api._good_suspect = False
     yield
     license_api.invalidate_cache()
     license_api._activation_job.clear()
+    license_api._good_suspect = False
 
 
 @pytest.fixture(autouse=True)
@@ -911,6 +913,34 @@ def test_store_falls_back_for_mcp_without_no_activate(cli_path, tmp_path, monkey
     assert len(info.calls) == 2, "после отказа записи сводка взята из кэша прежнего ключа"
 
 
+def test_background_activation_result_is_the_server_answer(cli_path, tmp_path, monkeypatch):
+    """При продлении `activation_state=active` перенесён с прежнего ключа ещё до
+    сверки. Итог фоновой попытки -- ответ сервера (`refresh_ok`), у MCP без этого поля --
+    учёт неудачных попыток; итог прежнего ключа к новому не относится."""
+    monkeypatch.setattr(license_api, "bpmkit_config_dir", lambda: tmp_path / "cfg")
+    carried = dict(INFO_OK, activation_state="active")
+    cases = [
+        ({"refresh_ok": False, "activation_attempts_failed": 3}, False),
+        ({"refresh_ok": False, "refresh_timeout": True}, False),
+        ({"refresh_ok": True, "activation_attempts_failed": 0}, True),
+        ({"refresh_ok": True, "activation_state": "revoked"}, False),
+        ({"activation_attempts_failed": 1}, False),
+        ({}, True),
+    ]
+    for extra, expected in cases:
+        license_api._activation_job.clear()
+        runs = _Runs((0, json.dumps(dict(carried, **extra)), ""))
+        assert license_api.start_background_activation(_settings(cli_path), run=runs)
+        job = _wait_activation_job()
+        assert job["state"] == "done" and job["ok"] is expected, (extra, job)
+        assert bool(job["error"]) is bool(extra.get("refresh_timeout")), (extra, job)
+
+    # MCP без --no-activate активирует сам: прежний итог фоновой попытки убирается
+    synced = _Runs((0, json.dumps({"ok": True, "online_activation": {"ok": True}}), ""))
+    license_api.license_store_token(_settings(cli_path), FAKE_KEY, run=synced)
+    assert license_api.activation_job() is None
+
+
 # --- экран лицензии не ждёт холодный CLI -----------------------------------------------
 @pytest.mark.parametrize("known", [True, False])
 def test_fast_snapshot_does_not_wait_for_cold_cli(cli_path, known):
@@ -940,7 +970,7 @@ def test_fast_snapshot_does_not_wait_for_cold_cli(cli_path, known):
     assert "checking" not in done and done["check_failed"] is True and len(calls) == 1
 
 
-def test_fast_snapshot_after_key_change_never_shows_previous_key(cli_path):
+def test_fast_snapshot_after_key_change_never_shows_previous_key(cli_path, tmp_path, monkeypatch):
     """После смены ключа экран сразу пишет «проверяется», прежняя сводка не показывается даже
     при отказе CLI, а ответ CLI, начатого до смены ключа, в кэш не попадает."""
     import threading
@@ -965,9 +995,20 @@ def test_fast_snapshot_after_key_change_never_shows_previous_key(cli_path):
     gate.set()
     failed = license_api.license_snapshot(settings, run=None, wait=5)
     assert failed["status"] == "unavailable" and failed["check_failed"] is True
+    assert failed["key_changed"] is True  # быстрый отказ тоже говорит о смене ключа
+    # exe на время обновления нет на диске: прежний ключ тоже не показывается
+    with monkeypatch.context() as m:
+        m.setattr(license_api, "_candidate_roots", lambda extra_roots=None: [tmp_path / "empty"])
+        gone = license_api.license_snapshot(CompanionSettings(), wait=5)
+    assert gone["status"] == "unavailable" and gone["check_failed"] and gone["key_changed"]
+    assert "licensee" not in gone
     fresh = dict(INFO_OK, licensee="Новый ключ")
     snap = license_api.license_snapshot(settings, run=_Runs((0, json.dumps(fresh), "")), wait=5)
     assert snap["licensee"] == "Новый ключ" and "checking" not in snap
+    # отказ без смены ключа оставляет прежние данные
+    license_api.invalidate_cache()
+    kept = license_api.license_snapshot(settings, run=_Runs((2, "", "сбой")), wait=5)
+    assert kept["licensee"] == "Новый ключ" and kept["check_failed"] and "key_changed" not in kept
 
 
 @pytest.mark.skipif(__import__("shutil").which("node") is None,
@@ -984,13 +1025,19 @@ def test_page_polls_while_license_is_being_checked(tmp_path):
         "let licenseRecheckTimer = null, lastLicense = null; const applied = [], waits = [];",
         "const LICENSE_RECHECK_MS = 30000, LICENSE_CHECKING_POLL_MS = 2000;",
         "const setTimeout = (f, ms) => { waits.push(ms); return 1; }, clearTimeout = () => {};",
-        "const applyLicense = (s) => { applied.push(s.status); lastLicense = s; };",
+        "const LICENSE_CHANNEL_STATUSES = ['valid', 'expiring'], document = {querySelector: () => null};",
+        "const noop = () => {}, updatesDialogIsOpen = () => false, renderLicensePane = noop,",
+        "  renderLicenseNet = noop, renderLicenseBanners = noop, renderLicenseStatusline = noop,",
+        "  renderCliHint = noop, renderMcpVersion = noop, renderAboutUpdates = noop, renderMcpChip = noop,",
+        "  maybeShowLicenseCritModal = noop, maybeAutoNetProbe = () => applied.push(lastLicense.status);",
         "const renderLicenseChecking = () => applied.push('reset');",
         "const byId = () => ({}), describeApiError = String;",
         "let reply = null; const apiGet = async () => reply;",
+        _extract_function(js, "applyLicense"),
         _extract_function(js, "takeLicense"), _extract_function(js, "refreshLicense"),
+        "const ok = {status: 'valid', edition: 'companion'}, bad = {status: 'unavailable', check_failed: true};",
         "(async () => { for (const r of [{status: 'checking', checking: true},",
-        "  {status: 'valid', checking: true}, {status: 'valid'}, {status: 'unavailable', check_failed: true},",
+        "  {...ok, checking: true}, ok, bad, {...bad, key_changed: true},",
         "  {status: 'checking', checking: true, key_changed: true}])",
         "  { reply = r; await refreshLicense(); }",
         "  console.log(JSON.stringify({applied, waits})); })();"])
@@ -999,5 +1046,60 @@ def test_page_polls_while_license_is_being_checked(tmp_path):
     proc = subprocess.run([shutil.which("node"), str(path)], capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=30)
     assert proc.returncode == 0, proc.stderr
-    assert json.loads(proc.stdout) == {"applied": ["valid", "valid", "unavailable", "reset"],
-                                       "waits": [2000, 2000, 30000, 2000]}
+    # отказ без смены ключа держит рабочий вид, после смены ключа -- нет
+    assert json.loads(proc.stdout) == {
+        "applied": ["valid", "valid", "valid", "unavailable", "reset"],
+        "waits": [2000, 2000, 30000, 30000, 2000]}
+
+
+@pytest.mark.skipif(__import__("shutil").which("node") is None,
+                    reason="node недоступен в этой среде")
+def test_page_reports_activation_by_server_answer(tmp_path):
+    """«Подтверждена сервером» -- только по итогу фоновой попытки; активация,
+    перенесённая с прежнего ключа, подтверждением не считается ни в тосте, ни в строке."""
+    import shutil
+    import subprocess
+
+    from tests.test_gap604_updates_badge import _extract_function
+
+    js = (Path(server_module.__file__).parent / "web" / "app.js").read_text(encoding="utf-8")
+    script = "\n".join([
+        "let licenseActPollTimer = null, licenseActPollStarted = 0, licenseRetryNotify = false;",
+        "const LICENSE_ACT_POLL_MS = 1, LICENSE_ACT_POLL_MAX_MS = 9999, toasts = [];",
+        "const toast = (t) => toasts.push(t), takeLicense = () => {}, runNetProbe = () => {};",
+        "const why = 'Сервер активации не отвечает'; let reply = null; const apiGet = async () => reply;",
+        *[_extract_function(js, name) for name in (
+            "formatDate", "licenseActivationView", "finishLicenseRetry", "pollLicenseActivation",
+            "licenseStoredToast")],
+        "const base = {activation_state: 'active', activated: true, activated_at: '2026-10-05T10:00:00'};",
+        "const at = '2026-12-28T07:00:00Z', later = '2026-12-28T08:00:00+00:00';",
+        "const failed = {...base, activation_job: {state: 'done', ok: false, error: '', started_at: at},",
+        "  activation_attempts_failed: 3, activation_last_error_message_ru: why};",
+        "const passed = {...base, activation_job: {state: 'done', ok: true, started_at: at}};",
+        "const running = {...base, activation_job: {state: 'running', started_at: at}};",
+        "const healed = {...failed, activation_attempts_failed: 0, activation_last_attempt_at: later,",
+        "  activation_last_error_message_ru: ''};",
+        "(async () => { const got = [];",
+        "  for (const retry of [false, true]) for (const r of [failed, passed]) {",
+        "    toasts.length = 0; licenseRetryNotify = retry; reply = r; pollLicenseActivation(running);",
+        "    await new Promise((res) => setTimeout(res, 40)); got.push(toasts.slice()); }",
+        "  const row = (s) => licenseActivationView(s).text;",
+        "  const stored = licenseStoredToast({...running, online_activation: {ok: null, skipped: true},",
+        "    replaced: {kind: 'renewal_same_id'}});",
+        "  console.log(JSON.stringify({got, stored, running: row(running), failed: row(failed),",
+        "    passed: row(passed), healed: row(healed),",
+        "    offline: row({...failed, activation_exempt: 'offline'})})); })();"])
+    path = tmp_path / "activation.js"
+    path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([shutil.which("node"), str(path)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    out = json.loads(proc.stdout)
+    why = "Сервер активации не отвечает"
+    assert out["got"] == [[], ["Активация подтверждена сервером"],
+                          [f"Активация не подтверждена: {why}"], ["Активация подтверждена сервером."]]
+    assert "в фоне" in out["stored"]
+    assert out["running"] == "проверяется сервером активации…"
+    assert "не подтвердил" in out["failed"] and why in out["failed"]
+    here = "этом компьютере · 05.10.2026"
+    assert out["passed"] == out["healed"] == out["offline"] == here

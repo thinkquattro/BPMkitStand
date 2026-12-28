@@ -987,7 +987,7 @@ def test_installer_outcome_by_ticket_follows_disk_version(tmp_path, monkeypatch)
 
 
 def test_long_check_failure_wraps_inside_updates_window():
-    """GAP-2183: длинная причина отказа в шапке переносится, «проверено …» -- в одну строку."""
+    """Длинная причина отказа в шапке переносится, «проверено …» -- в одну строку."""
     css = re.sub(r"/\*.*?\*/", "", (WEB_DIR / "style.css").read_text(encoding="utf-8"), flags=re.S)
     rules = [([s.strip() for s in head.split(",")], body)
              for head, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css)]
