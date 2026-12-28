@@ -984,3 +984,20 @@ def test_installer_outcome_by_ticket_follows_disk_version(tmp_path, monkeypatch)
     state.releases["installer_ticket"]["for_hub"] = True
     assert ask() == "unknown"
     assert releases.installer_outcome_by_ticket(state, "чужой") is None
+
+
+def test_long_check_failure_wraps_inside_updates_window():
+    """GAP-2183: длинная причина отказа в шапке переносится, «проверено …» -- в одну строку."""
+    css = re.sub(r"/\*.*?\*/", "", (WEB_DIR / "style.css").read_text(encoding="utf-8"), flags=re.S)
+    rules = [([s.strip() for s in head.split(",")], body)
+             for head, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css)]
+
+    def props(*selectors):
+        return "".join(body for heads, body in rules if set(heads) & set(selectors))
+
+    status = props(".upd-checked-at", ".modal-box-updates .upd-checked-at",
+                   ".modal-box-updates #updates-check-status")
+    assert "nowrap" not in status
+    assert "max-width" in status and "overflow-wrap: anywhere" in status
+    assert "nowrap" in props(".modal-box-updates #updates-checked-at")
+    assert "overflow-wrap: anywhere" in props(".modal-box-updates #updates-error")

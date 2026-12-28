@@ -746,8 +746,22 @@ body {
   gap: 4px;
 }
 
-.modal-box-updates .upd-checked-at {
+/* В строку — только короткая отметка «проверено …». Причина отказа в updates-check-status
+   бывает длинной: переносится под кнопкой, окно вбок не прокручивается. */
+.modal-box-updates #updates-checked-at {
   white-space: nowrap;
+}
+
+.modal-box-updates #updates-check-status {
+  max-width: 320px;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+/* Пути и адреса без пробелов в тексте отказа под шапкой. */
+.modal-box-updates #updates-error,
+.modal-box-updates #updates-note {
+  overflow-wrap: anywhere;
 }
 
 /* Команда pip и иконка копирования рядом с ней. */
