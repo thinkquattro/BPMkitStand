@@ -1054,6 +1054,41 @@ def test_page_polls_while_license_is_being_checked(tmp_path):
 
 @pytest.mark.skipif(__import__("shutil").which("node") is None,
                     reason="node недоступен в этой среде")
+def test_poll_failure_note_leaves_after_successful_poll(tmp_path):
+    """Сообщение о сбое опроса уходит после успешного; ошибка ввода ключа остаётся."""
+    import shutil
+    import subprocess
+
+    from tests.test_gap604_updates_badge import _extract_function
+
+    js = (Path(server_module.__file__).parent / "web" / "app.js").read_text(encoding="utf-8")
+    script = "\n".join([
+        "let licenseRecheckTimer = null, lastLicense = null;",
+        "const LICENSE_RECHECK_MS = 30000, LICENSE_CHECKING_POLL_MS = 2000;",
+        "const setTimeout = () => 1, clearTimeout = () => {}, applyLicense = () => {};",
+        "const renderLicenseChecking = () => {};",
+        "const el = {textContent: ''}; const byId = () => el;",
+        "const describeApiError = (e) => e.message;",
+        "let fail = false; const apiGet = async () => {",
+        "  if (fail) throw new Error('Нет связи с диспетчером'); return {status: 'valid'}; };",
+        _extract_function(js, "takeLicense"), "async " + _extract_function(
+            js, "refreshLicense").removeprefix("async "),
+        "const poll = async (bad) => { fail = bad; await refreshLicense(); return el.textContent; };",
+        "(async () => { const out = [await poll(true), await poll(false)];",
+        "  el.textContent = 'Ключ не принят'; out.push(await poll(false), await poll(true),",
+        "    await poll(false));",
+        "  console.log(JSON.stringify(out)); })();"])
+    path = tmp_path / "poll_note.js"
+    path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([shutil.which("node"), str(path)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == [
+        "Нет связи с диспетчером", "", "Ключ не принят", "Ключ не принят", "Ключ не принят"]
+
+
+@pytest.mark.skipif(__import__("shutil").which("node") is None,
+                    reason="node недоступен в этой среде")
 def test_page_reports_activation_by_server_answer(tmp_path):
     """«Подтверждена сервером» -- только по итогу фоновой попытки; активация,
     перенесённая с прежнего ключа, подтверждением не считается ни в тосте, ни в строке."""

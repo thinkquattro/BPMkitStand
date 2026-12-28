@@ -300,3 +300,47 @@ def test_offline_note_rechecks_and_clears_itself(tmp_path):
     assert out["still"] == ["Бэкенд недоступен", 1]
     assert out["back"] == ["", "Установлена актуальная версия", 0, 1]
     assert out["closed"] == ["", 0]
+
+
+@pytest.mark.skipif(__import__("shutil").which("node") is None,
+                    reason="node недоступен в этой среде")
+def test_status_line_agrees_with_mcp_row(tmp_path):
+    """Строка MCP говорит «скачана» -- верхняя строка из того же ответа не пишет «скачиваем»,
+    даже если запись о скачивании ещё `running` или уже пропала из ответа."""
+    import json
+    import shutil
+    import subprocess
+
+    from tests.test_gap604_updates_badge import _extract_function
+
+    js = APP_JS.read_text(encoding="utf-8")
+    names = ("releasesBlock", "installerBlock", "parseVersion", "compareVersions",
+             "isNewerVersion", "pendingInstaller", "formatMegabytes", "mcpUpdateView",
+             "stagingErrorText", "renderStagingProgress")
+    script = "\n".join([
+        "const STAGING_POLL_MS = 3000; let stagingPollTimer = null, stagingSeenRunning = false;",
+        "let companionBusy = false, polls = 0;",
+        "const setTimeout = () => { polls++; return 1; }, updatesDialogIsOpen = () => false;",
+        "const line = {textContent: ''}; const byId = () => line;",
+        *(_extract_function(js, n) for n in names),
+        "const releases = {known_latest: '2.0.0', current_version: '1.0.0', update_available: true,",
+        "  requires_installer: true};",
+        "const running = {running: true, kind: 'installer', version: '2.0.0'};",
+        "const show = (staging, staged) => { renderStagingProgress({state: {releases}, staging,",
+        "  installer: {staged: staged ? {version: '2.0.0'} : null}}); return line.textContent; };",
+        "const out = [show(running, false), show(running, true), polls > 0];",
+        "stagingPollTimer = null; out.push(show({...running, running: false}, true));",
+        "show(running, false); out.push(show(null, true));",
+        "show(running, false); out.push(show(null, false));",
+        "out.push(show({running: true, kind: 'hub', version: '3.0.0'}, true));",
+        "console.log(JSON.stringify(out));"])
+    path = tmp_path / "status_line.js"
+    path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([shutil.which("node"), str(path)], capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    loading = "Доступна версия 2.0.0 — скачиваем…"
+    ready = "Версия 2.0.0 скачана и проверена"
+    assert json.loads(proc.stdout) == [
+        loading, ready, True, ready, ready, "",
+        "Доступна версия диспетчера 3.0.0 — скачиваем…"]
