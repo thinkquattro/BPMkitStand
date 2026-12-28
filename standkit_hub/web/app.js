@@ -2455,16 +2455,12 @@
     return e instanceof TypeError && e.status === undefined;
   }
 
-  // Плашка окна «Обновления» — не длиннее двух строк: «что случилось — что нажать».
-  // Длинный (серверный) текст обрезается, полный остаётся подсказкой title.
-  const NOTE_LIMIT = 140;
-
+  // Отказ действия в окне «Обновления» — целиком: совет «что нажать» стоит в конце
+  // серверного текста, обрезка съедала именно его. Перенос по словам — стилем.
   function setNote(node, text) {
     if (!node) return;
-    const full = String(text || "");
-    const long = full.length > NOTE_LIMIT;
-    node.textContent = long ? `${full.slice(0, NOTE_LIMIT - 1).trimEnd()}…` : full;
-    node.title = long ? full : "";
+    node.textContent = String(text || "");
+    node.title = "";
   }
 
   function describeApiError(e) {
@@ -6310,14 +6306,30 @@
   function renderStagingProgress(status) {
     const staging = status && status.staging;
     const line = byId("updates-check-status");
-    if (!staging || !line) return;
+    if (!line) return;
+    // «Скачана» -- по тому же правилу и из того же ответа, что строка MCP: отметка
+    // `staging.running` снимается позже записи о файле, а бывает и пропадает из ответа.
+    const view = mcpUpdateView(status);
+    const ready = view.state === "staged_installer" ? pendingInstaller(status).version
+      : view.state === "staged_binary" ? releasesBlock(status).staged_version : "";
+    const sameFile = !staging || ((staging.kind === "release" || staging.kind === "installer") &&
+      (!staging.version || staging.version === ready));
+    if (stagingSeenRunning && !companionBusy && sameFile && (ready || !staging) &&
+        !(staging && staging.error)) {
+      line.textContent = ready ? `Версия ${ready} скачана и проверена` : "";
+      if (!staging || !staging.running) {
+        stagingSeenRunning = false;
+        return;
+      }
+    }
+    if (!staging) return;
     const version = String(staging.version || "").trim();
     const owner = staging.kind === "hub" ? " диспетчера"
       : staging.kind === "skills" ? " скиллов" : "";
     if (staging.running) {
       stagingSeenRunning = true;
       const found = version ? `Доступна версия${owner} ${version}` : `Доступна новая версия${owner}`;
-      if (!companionBusy) line.textContent = `${found} — скачиваем…`;
+      if (!companionBusy && !(ready && sameFile)) line.textContent = `${found} — скачиваем…`;
       if (!stagingPollTimer) {
         stagingPollTimer = setTimeout(() => {
           stagingPollTimer = null;
@@ -7641,6 +7653,11 @@
     clearTimeout(licenseRecheckTimer);
     licenseRecheckTimer = null;
     if (!data) return;
+    // Сводка пришла -- текст сбоя опроса снимается. `pollError` ставит только сбой опроса:
+    // ошибки ввода ключа и чтения файла с ним не совпадают и остаются.
+    const errorEl = byId("license-error");
+    if (errorEl.pollError && errorEl.textContent === errorEl.pollError) errorEl.textContent = "";
+    errorEl.pollError = "";
     // «checking» без прежней сводки применять нечего: экран остаётся в виде «проверяем».
     // Прежняя сводка относится к прежнему ключу: отказ проверки её на экране не держит.
     if (data.key_changed) lastLicense = null;
@@ -7659,7 +7676,10 @@
     try {
       takeLicense(await apiGet("/api/license"));
     } catch (e) {
-      byId("license-error").textContent = describeApiError(e);
+      const errorEl = byId("license-error");
+      if (!errorEl.textContent || errorEl.textContent === errorEl.pollError) {
+        errorEl.textContent = errorEl.pollError = describeApiError(e);
+      }
       licenseRecheckTimer = setTimeout(refreshLicense, LICENSE_RECHECK_MS);
     }
   }

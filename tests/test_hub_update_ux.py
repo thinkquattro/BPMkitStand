@@ -862,12 +862,13 @@ def test_long_reasons_go_to_hint_or_more_via_node(tmp_path):
              "isNewerVersion", "pendingInstaller", "formatMegabytes", "mcpUpdateView",
              "setNote", "autoEventNextStep", "describeAutoEvent")
     reason = ("причина " * 40).strip()
+    refusal = reason + ". Перезапустите диспетчер с правами администратора."
     script = "\n".join([*(_extract_function(js, n) for n in names),
         "const NOTE_LIMIT = 140;",
         f"const reason = {json.dumps(reason)};",
         "const view = mcpUpdateView({state: {releases: {known_latest: '2.0.0', status: 'error',",
         "  current_version: '1.0.0', update_available: true, detail: reason}}});",
-        "const node = {}; setNote(node, reason);",
+        f"const node = {{}}; setNote(node, {json.dumps(refusal)});",
         "const next = (kind, rel) => describeAutoEvent({kind, from: '1.0.0', to: '2.0.0'}, '1.0.0',",
         "  autoEventNextStep({state: {releases: rel}}, {kind, from: '1.0.0'}));",
         "console.log(JSON.stringify([view.detail, view.hint, node.textContent, node.title,",
@@ -884,7 +885,8 @@ def test_long_reasons_go_to_hint_or_more_via_node(tmp_path):
         "нажмите «Скачать»", "для повтора нажмите «Разрешить снова»",
         "нажмите «Проверить обновления»"]
     assert len(detail) <= 80 and "Повторить" in detail and hint == reason
-    assert len(shown) <= NOTE_LIMIT and title == reason
+    # отказ действия виден целиком вместе с советом (перенос -- стилем), без подсказки
+    assert shown == refusal and not title
     assert 'id="upd-hub-selfupdate-fail-more"' in _read("index.html")
 
 
